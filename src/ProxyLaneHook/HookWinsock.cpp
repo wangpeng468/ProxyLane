@@ -8,6 +8,9 @@
 #include "BrowserQuicPolicy.h"
 #include "HookWinsock.h"
 #include "LibraryLoaderHook.h"
+#include "ProxyEnvironment.h"
+#include "LanguageOverrideHooks.h"
+#include "SystemProxyRegistry.h"
 #include "ProcessArchitecture.h"
 #include <psapi.h>
 #include <ipexport.h>
@@ -29,6 +32,36 @@
 #pragma comment(lib,"ws2_32.lib")
 
 CHookWinsock *g_pHookWinsock = NULL;
+static volatile LONG g_timezoneSnapshotEnabled = 0;
+static ProxyTimezonePayload g_timezoneSnapshot = {};
+struct TimezoneYearRule { WORD year; TIME_ZONE_INFORMATION rules; };
+static TimezoneYearRule g_timezoneYears[8] = {};
+static unsigned g_nextTimezoneYear = 0;
+static CRITICAL_SECTION g_timezoneYearsLock;
+
+static void PublishTimezoneSnapshot(const ProxyTimezonePayload& payload, BOOL enabled)
+{
+	if (!enabled)
+	{
+		InterlockedExchange(&g_timezoneSnapshotEnabled, 0);
+		ZeroMemory(&g_timezoneSnapshot, sizeof(g_timezoneSnapshot));
+		return;
+	}
+	// The snapshot is published before any timezone detour is attached and is
+	// cleared only after detachment. Hooks therefore read a stable POD value
+	// without dereferencing the CHookWinsock lifetime during process bootstrap.
+	g_timezoneSnapshot = payload;
+	MemoryBarrier();
+	InterlockedExchange(&g_timezoneSnapshotEnabled, 1);
+}
+
+static BOOL ReadTimezoneSnapshot(ProxyTimezonePayload& payload)
+{
+	if (InterlockedCompareExchange(&g_timezoneSnapshotEnabled, 0, 0) == 0)
+		return FALSE;
+	payload = g_timezoneSnapshot;
+	return TRUE;
+}
 
 static BOOL IsWSABufferPayloadAllowed(LPWSABUF buffers, DWORD bufferCount,
 	size_t maxPayload)
@@ -326,6 +359,10 @@ CHookWinsock::CHookWinsock(void)
 {
 	InitializeCriticalSection(&m_RequestPipeLock);
 	InitializeCriticalSection(&m_PRCPipeNameLock);
+	InitializeCriticalSection(&m_timezoneRegistryLock);
+	InitializeCriticalSection(&g_timezoneYearsLock);
+	ZeroMemory(g_timezoneYears, sizeof(g_timezoneYears));
+	g_nextTimezoneYear = 0;
 	m_ProcessCreationTls = TlsAlloc();
 	m_tlsError = m_ProcessCreationTls == TLS_OUT_OF_INDEXES ? ::GetLastError() : 0;
 	m_hookFailure.Set(0, NULL, NULL, NULL);
@@ -333,6 +370,15 @@ CHookWinsock::CHookWinsock(void)
 	ZeroMemory(m_HookApis, sizeof(m_HookApis));
 	ZeroMemory(m_HookedInfo, sizeof(m_HookedInfo));
 	ZeroMemory(&m_psi, sizeof(m_psi));
+	ZeroMemory(&m_timezonePayload, sizeof(m_timezonePayload));
+	m_timezoneAvailable = FALSE;
+	ZeroMemory(m_timezoneBindings, sizeof(m_timezoneBindings));
+	m_timezoneBindingCount = 0;
+	m_timezoneHooksInstalled = FALSE;
+	ZeroMemory(m_timezoneRegistryBindings, sizeof(m_timezoneRegistryBindings));
+	m_timezoneRegistryBindingCount = 0;
+	m_timezoneRegistryHooksInstalled = FALSE;
+	ZeroMemory(m_timezoneRegistry, sizeof(m_timezoneRegistry));
 	ZeroMemory(&m_appLauncherHost, sizeof(m_appLauncherHost));
 	ZeroMemory(m_LocalDnsHostName, sizeof(m_LocalDnsHostName));
 	ZeroMemory(m_ChildGuardName, sizeof(m_ChildGuardName));
@@ -363,6 +409,8 @@ CHookWinsock::~CHookWinsock(void)
 	m_RequestPipe.Disconnect();
 	DeleteCriticalSection(&m_RequestPipeLock);
 	DeleteCriticalSection(&m_PRCPipeNameLock);
+	DeleteCriticalSection(&m_timezoneRegistryLock);
+	DeleteCriticalSection(&g_timezoneYearsLock);
 	if (m_ProcessCreationTls != TLS_OUT_OF_INDEXES)
 		TlsFree(m_ProcessCreationTls);
 	g_pHookWinsock = NULL;
@@ -458,12 +506,29 @@ BOOL CHookWinsock::EnableHook()
 	PRCINFO startupInfo;
 	bool quicPolicy=false;
 	AppLauncherHostInfo launcher = {};
-	if (!PRCPipeClient.GetPRCStartupInfo(&startupInfo, &quicPolicy, &launcher))
+	if (!PRCPipeClient.GetPRCStartupInfo(&startupInfo, &quicPolicy, &launcher, &m_isolateSystemProxy))
 	{
 		SetHookFailure(::GetLastError(), "read-startup-info", "PRC", "GetPRCStartupInfo");
 		PRCPipeClient.Disconnect();
 		PRCPipeClient.Connect(m_szPRCPipeName);
 		return ReportHookFailure(&PRCPipeClient);
+	}
+	// Timezone is an optional, independent exchange. Older PRC hosts close the
+	// pipe on the unknown action, so use a fresh connection and fail closed.
+	{
+		ProxyTimezonePayload payload = {};
+		if (CPRCPipeClient::PRCGetProxyTimezoneInfo(m_szPRCPipeName, &payload) && payload.enabled)
+		{
+			m_timezonePayload = payload;
+			m_timezoneAvailable = TRUE;
+			PublishTimezoneSnapshot(m_timezonePayload, TRUE);
+		}
+		else
+		{
+			ZeroMemory(&m_timezonePayload, sizeof(m_timezonePayload));
+			m_timezoneAvailable = FALSE;
+			PublishTimezoneSnapshot(m_timezonePayload, FALSE);
+		}
 	}
 	{ CScopedCriticalSection lock(&m_PRCPipeNameLock); m_appLauncherHost=launcher; }
 
@@ -503,6 +568,9 @@ BOOL CHookWinsock::EnableHook()
 
 	BrowserQuicPolicy::Initialize(m_szPRCPipeName,quicPolicy && m_psi.bHookUDP && !m_psi.bBlockUDP);
 	BOOL bOK = HookWinsock();
+	if (bOK && m_isolateSystemProxy) ProxyEnvironment::ClearCurrent();
+	if (bOK)
+		LanguageOverrideHooks::Start(CPRCPipeClient::PRCGetProxyLanguage(m_szPRCPipeName));
 	if (!bOK && m_ChildGuardInstalled)
 	{
 		SetEnvironmentVariableW(m_ChildGuardName, NULL);
@@ -592,7 +660,12 @@ CString CHookWinsock::GetPRCPipeName()
 BOOL CHookWinsock::DisableHook()
 {
 	// Caller owns quiescence. Never destroy callback state if detach fails.
+	if (!LanguageOverrideHooks::Stop()) return FALSE;
 	if (!ShellLaunchHooks::RestoreInterfaces()) return FALSE;
+	if (!m_systemProxyApis.Stop()) return FALSE;
+	if (!ApplyRegistryHooks(FALSE)) return FALSE;
+	if (m_timezoneHooksInstalled && !ApplyTimezoneHooks(FALSE))
+		return FALSE;
 	if (m_bHookEnabled && !ApplyHooks(false))
 		return FALSE;
 	ShellLaunchHooks::Shutdown();
@@ -602,6 +675,9 @@ BOOL CHookWinsock::DisableHook()
 	ZeroMemory(m_ChildGuardName, sizeof(m_ChildGuardName));
 	ZeroMemory(m_HookedInfo, sizeof(m_HookedInfo));
 	ZeroMemory(&m_psi, sizeof(m_psi));
+	ZeroMemory(&m_timezonePayload, sizeof(m_timezonePayload));
+	m_timezoneAvailable = FALSE;
+	PublishTimezoneSnapshot(m_timezonePayload, FALSE);
 	return TRUE;
 }
 
@@ -2148,7 +2224,7 @@ static BOOL BuildWideChildEnvironment(
 	LPVOID suppliedEnvironment,
 	BOOL addMarker,
 	LPCWSTR variableName,
-	DWORD deferredSignatureFlags,
+	DWORD deferredSignatureFlags, bool stripProxyEnvironment,
 	std::vector<BYTE>& output)
 {
 	const BOOL hasVariableName = variableName && variableName[0];
@@ -2170,7 +2246,8 @@ static BOOL BuildWideChildEnvironment(
 		it != entries.end();)
 	{
 		if ((hasVariableName && EnvironmentEntryHasName(*it, variableName)) ||
-			EnvironmentEntryHasName(*it, PROXYLANE_DEFERRED_CIG_ENV_W))
+			EnvironmentEntryHasName(*it, PROXYLANE_DEFERRED_CIG_ENV_W) ||
+			(stripProxyEnvironment && ProxyEnvironment::IsProxyEntry(it->c_str())))
 			it = entries.erase(it);
 		else
 			++it;
@@ -2192,7 +2269,7 @@ static BOOL BuildAnsiChildEnvironment(
 	LPVOID suppliedEnvironment,
 	BOOL addMarker,
 	LPCWSTR variableName,
-	DWORD deferredSignatureFlags,
+	DWORD deferredSignatureFlags, bool stripProxyEnvironment,
 	std::vector<BYTE>& output)
 {
 	char ansiName[64] = "";
@@ -2225,7 +2302,8 @@ static BOOL BuildAnsiChildEnvironment(
 		it != entries.end();)
 	{
 		if ((hasVariableName && EnvironmentEntryHasName(*it, ansiName)) ||
-			EnvironmentEntryHasName(*it, PROXYLANE_DEFERRED_CIG_ENV_A))
+			EnvironmentEntryHasName(*it, PROXYLANE_DEFERRED_CIG_ENV_A) ||
+			(stripProxyEnvironment && ProxyEnvironment::IsProxyEntry(it->c_str())))
 			it = entries.erase(it);
 		else
 			++it;
@@ -2249,17 +2327,18 @@ static BOOL BuildChildEnvironment(
 	BOOL addMarker,
 	LPCWSTR variableName,
 	DWORD deferredSignatureFlags,
-	std::vector<BYTE>& output)
+	std::vector<BYTE>& output,
+	bool stripProxyEnvironment = false)
 {
-	if ((!variableName || !variableName[0]) && deferredSignatureFlags == 0)
+	if ((!variableName || !variableName[0]) && deferredSignatureFlags == 0 && !stripProxyEnvironment)
 		return FALSE;
 	if (creationFlags & CREATE_UNICODE_ENVIRONMENT)
 	{
 		return BuildWideChildEnvironment(suppliedEnvironment, addMarker,
-			variableName, deferredSignatureFlags, output);
+			variableName, deferredSignatureFlags, stripProxyEnvironment, output);
 	}
 	return BuildAnsiChildEnvironment(suppliedEnvironment, addMarker,
-		variableName, deferredSignatureFlags, output);
+		variableName, deferredSignatureFlags, stripProxyEnvironment, output);
 }
 
 class CChildResumeGuard
@@ -2492,8 +2571,15 @@ BOOL WINAPI CHookWinsock::inhook_CreateProcessInternalW(
 			lpProcessAttributes, lpThreadAttributes, bInheritHandles, flags, environment,
 			lpCurrentDirectory, lpStartupInfo, lpProcessInformation, hNewToken);
 	};
-	if (!m_psi.bHookCreateProcess || TlsGetValue(m_ProcessCreationTls))
+	if (TlsGetValue(m_ProcessCreationTls))
 		return create(dwCreationFlags, lpEnvironment);
+	if (!m_psi.bHookCreateProcess)
+	{
+		std::vector<BYTE> environment;
+		if (!m_isolateSystemProxy) return create(dwCreationFlags, lpEnvironment);
+		if (!BuildChildEnvironment(lpEnvironment, dwCreationFlags, FALSE, NULL, 0, environment, true)) return FALSE;
+		return create(dwCreationFlags, environment.data());
+	}
 
 	// Shell's helper must run as an ordinary PL CLI, without our DLL or the
 	// child's injection guard marker. This also prevents recursive CLI forwarding.
@@ -2534,16 +2620,19 @@ BOOL WINAPI CHookWinsock::inhook_CreateProcessInternalW(
 	// must never carry ProxyLane's marker because ProxyLane does not own that
 	// suspension.
 	const BOOL mustRewriteEnvironment = (m_ChildGuardInstalled &&
-		((bSuspend && lpEnvironment != NULL) || !bSuspend)) || addDeferredCig;
-	if (mustRewriteEnvironment && BuildChildEnvironment(
+		((bSuspend && lpEnvironment != NULL) || !bSuspend)) || addDeferredCig || m_isolateSystemProxy;
+	if (mustRewriteEnvironment)
+	{
+		if (BuildChildEnvironment(
 		lpEnvironment,
 		originalCreationFlags,
 		bSuspend,
 		m_ChildGuardName,
 		deferredSignatureFlags,
-		childEnvironment))
-	{
-		effectiveEnvironment = &childEnvironment[0];
+		childEnvironment, m_isolateSystemProxy))
+			effectiveEnvironment = childEnvironment.data();
+		else if (m_isolateSystemProxy)
+			return FALSE;
 	}
 
 	// A public call may nest KernelBase and the internal export. The outermost
@@ -2654,7 +2743,7 @@ BOOL WINAPI CHookWinsock::inhook_CreateProcessWithLogonW(
 	LPVOID environment, LPCWSTR currentDirectory, LPSTARTUPINFOW startup,
 	LPPROCESS_INFORMATION process)
 {
-	if (!m_psi.bHookCreateProcess || TlsGetValue(m_ProcessCreationTls))
+	if (TlsGetValue(m_ProcessCreationTls))
 		return CallTrampoline(CreateProcessWithLogonW)(username, domain, password,
 			logonFlags, applicationName, commandLine, creationFlags, environment,
 			currentDirectory, startup, process);
@@ -2663,10 +2752,13 @@ BOOL WINAPI CHookWinsock::inhook_CreateProcessWithLogonW(
 	std::vector<BYTE> childEnvironment;
 	// NULL asks Windows to build the OTHER user's environment. Never replace
 	// it with the caller's environment (or perform a second credential logon).
-	if (environment && m_ChildGuardInstalled && BuildChildEnvironment(
-		environment, creationFlags, ownsSuspension, m_ChildGuardName, 0,
-		childEnvironment))
-		environment = &childEnvironment[0];
+	if (environment && (m_ChildGuardInstalled || m_isolateSystemProxy))
+	{
+		if (BuildChildEnvironment(environment, creationFlags, ownsSuspension && m_psi.bHookCreateProcess,
+			m_ChildGuardName, 0, childEnvironment, m_isolateSystemProxy))
+			environment = childEnvironment.data();
+		else if (m_isolateSystemProxy) return FALSE;
+	}
 
 	// Some Windows implementations can nest the internal creation API.
 	// Suppress only this thread's nested hook, so injection happens once.
@@ -2674,10 +2766,10 @@ BOOL WINAPI CHookWinsock::inhook_CreateProcessWithLogonW(
 		return FALSE;
 	BOOL created = CallTrampoline(CreateProcessWithLogonW)(username, domain,
 		password, logonFlags, applicationName, commandLine,
-		creationFlags | CREATE_SUSPENDED, environment, currentDirectory, startup, process);
+		creationFlags | (m_psi.bHookCreateProcess ? CREATE_SUSPENDED : 0), environment, currentDirectory, startup, process);
 	const DWORD creationError = ::GetLastError();
 	TlsSetValue(m_ProcessCreationTls, NULL);
-	if (created)
+	if (created && m_psi.bHookCreateProcess)
 		FinishChildCreation(process, ownsSuspension, applicationName, commandLine);
 	SetLastError(creationError);
 	return created;
@@ -2763,7 +2855,13 @@ void CHookWinsock::NotifyConnectedQuicUdp(SOCKET s)
 MyDetourProc(has_Return, HMODULE, WINAPI, LoadLibraryExW, (LPCWSTR path,HANDLE file,DWORD flags))
 {
     HMODULE result=Original_LoadLibraryExW(path,file,flags);DWORD error=GetLastError();
-    if(result)BrowserQuicPolicy::ModuleLoaded(path,flags);
+    if (result)
+    {
+        BrowserQuicPolicy::ModuleLoaded(path,flags);
+        const DWORD resourceFlags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+        if (!(flags & resourceFlags) && g_pHookWinsock)
+            g_pHookWinsock->RefreshSystemProxyApiHooks();
+    }
     SetLastError(error);return result;
 }
 MyDetourProc(has_Return, int, WSAAPI, send, (SOCKET s,const char* data,int len,int flags))
@@ -2837,6 +2935,996 @@ MyDetourProc(has_Return, DWORD, WINAPI, Icmp6SendEcho2, (HANDLE handle,
 	return Original_Icmp6SendEcho2(handle, event, callback, context,
 		const_cast<SOCKADDR_IN6*>(&loopback), const_cast<SOCKADDR_IN6*>(&loopback),
 		data, size, options, reply, capacity, timeout);
+}
+
+static void BuildVirtualTimeZone(const ProxyTimezonePayload& payload, TIME_ZONE_INFORMATION& info)
+{
+	ZeroMemory(&info, sizeof(info));
+	info.Bias = payload.bias;
+	info.StandardBias = payload.standardBias;
+	info.DaylightBias = payload.daylightBias;
+	info.StandardDate = payload.standardDate;
+	info.DaylightDate = payload.daylightDate;
+	wcsncpy_s(info.StandardName, payload.standardName, _TRUNCATE);
+	wcsncpy_s(info.DaylightName, payload.daylightName, _TRUNCATE);
+}
+
+static void BuildVirtualDynamicTimeZone(const ProxyTimezonePayload& payload,
+	ProxyDynamicTimeZoneInformation& info)
+{
+	ZeroMemory(&info, sizeof(info));
+	info.Bias = payload.bias;
+	info.StandardBias = payload.standardBias;
+	info.DaylightBias = payload.daylightBias;
+	info.StandardDate = payload.standardDate;
+	info.DaylightDate = payload.daylightDate;
+	wcsncpy_s(info.StandardName, payload.standardName, _TRUNCATE);
+	wcsncpy_s(info.DaylightName, payload.daylightName, _TRUNCATE);
+	wcsncpy_s(info.TimeZoneKeyName, payload.timeZoneKeyName, _TRUNCATE);
+	info.DynamicDaylightTimeDisabled = payload.dynamicDaylightTimeDisabled;
+}
+
+static DWORD GetVirtualTimeZoneId(const ProxyTimezonePayload& payload);
+
+static DWORD RegistryKeyKind(const std::wstring& path, bool systemProxy);
+
+static BOOL ResolveTimezoneRegistryPath(CHookWinsock* hook, HKEY root,
+	LPCWSTR subKey, DWORD* kind, std::wstring& path)
+{
+	if (!hook || !kind)
+		return FALSE;
+	WCHAR parent[512] = L"";
+	DWORD parentKind = 0;
+	if (root == HKEY_CURRENT_USER && hook->IsSystemProxyIsolationEnabled())
+		wcscpy_s(parent, L"HKCU");
+	else if (root != HKEY_LOCAL_MACHINE &&
+		!hook->LookupTimezoneRegistryHandle(root, &parentKind, parent, _countof(parent)))
+		return FALSE;
+	path = parent;
+	if (subKey && subKey[0])
+	{
+		if (!path.empty()) path += L'\\';
+		path += subKey;
+	}
+	*kind = RegistryKeyKind(path, hook->IsSystemProxyIsolationEnabled());
+	return *kind != 0;
+}
+
+static LONG CopyVirtualRegistryValue(const BYTE* source,
+	DWORD sourceBytes, LPBYTE data, LPDWORD dataBytes)
+{
+	if (!dataBytes)
+		return ERROR_INVALID_PARAMETER;
+	if (!data || *dataBytes < sourceBytes)
+	{
+		if (data && *dataBytes)
+			memcpy(data, source, min(*dataBytes, sourceBytes));
+		*dataBytes = sourceBytes;
+		return data ? ERROR_MORE_DATA : ERROR_SUCCESS;
+	}
+	memcpy(data, source, sourceBytes);
+	*dataBytes = sourceBytes;
+	return ERROR_SUCCESS;
+}
+
+static BOOL BuildVirtualRegistryValue(const ProxyTimezonePayload& payload,
+	DWORD kind, LPCWSTR valueName, DWORD* type, BYTE* data, DWORD* dataBytes)
+{
+	if (!valueName || !dataBytes)
+		return FALSE;
+	DWORD resolvedType = 0;
+	DWORD dword = 0;
+	const BYTE* source = NULL;
+	DWORD sourceBytes = 0;
+	if (kind == 1)
+	{
+		if (!_wcsicmp(valueName, L"TimeZoneKeyName"))
+		{
+			resolvedType = REG_SZ; source = reinterpret_cast<const BYTE*>(payload.timeZoneKeyName);
+			sourceBytes = (static_cast<DWORD>(wcslen(payload.timeZoneKeyName)) + 1) * sizeof(WCHAR);
+		}
+		else if (!_wcsicmp(valueName, L"StandardName"))
+		{
+			resolvedType = REG_SZ; source = reinterpret_cast<const BYTE*>(payload.standardName);
+			sourceBytes = (static_cast<DWORD>(wcslen(payload.standardName)) + 1) * sizeof(WCHAR);
+		}
+		else if (!_wcsicmp(valueName, L"DaylightName"))
+		{
+			resolvedType = REG_SZ; source = reinterpret_cast<const BYTE*>(payload.daylightName);
+			sourceBytes = (static_cast<DWORD>(wcslen(payload.daylightName)) + 1) * sizeof(WCHAR);
+		}
+		else if (!_wcsicmp(valueName, L"Bias"))
+		{
+			resolvedType = REG_DWORD; dword = static_cast<DWORD>(payload.bias); source = reinterpret_cast<const BYTE*>(&dword); sourceBytes = sizeof(dword);
+		}
+		else if (!_wcsicmp(valueName, L"StandardBias"))
+		{
+			resolvedType = REG_DWORD; dword = static_cast<DWORD>(payload.standardBias); source = reinterpret_cast<const BYTE*>(&dword); sourceBytes = sizeof(dword);
+		}
+		else if (!_wcsicmp(valueName, L"DaylightBias"))
+		{
+			resolvedType = REG_DWORD; dword = static_cast<DWORD>(payload.daylightBias); source = reinterpret_cast<const BYTE*>(&dword); sourceBytes = sizeof(dword);
+		}
+		else if (!_wcsicmp(valueName, L"ActiveTimeBias"))
+		{
+			const DWORD zoneId = GetVirtualTimeZoneId(payload);
+			dword = static_cast<DWORD>(payload.bias +
+				(zoneId == TIME_ZONE_ID_DAYLIGHT ? payload.daylightBias : payload.standardBias));
+			resolvedType = REG_DWORD; source = reinterpret_cast<const BYTE*>(&dword); sourceBytes = sizeof(dword);
+		}
+		else if (!_wcsicmp(valueName, L"StandardStart"))
+		{
+			resolvedType = REG_BINARY; source = reinterpret_cast<const BYTE*>(&payload.standardDate); sourceBytes = sizeof(SYSTEMTIME);
+		}
+		else if (!_wcsicmp(valueName, L"DaylightStart"))
+		{
+			resolvedType = REG_BINARY; source = reinterpret_cast<const BYTE*>(&payload.daylightDate); sourceBytes = sizeof(SYSTEMTIME);
+		}
+		else if (!_wcsicmp(valueName, L"DynamicDaylightTimeDisabled"))
+		{
+			dword = payload.dynamicDaylightTimeDisabled ? 1 : 0;
+			resolvedType = REG_DWORD; source = reinterpret_cast<const BYTE*>(&dword); sourceBytes = sizeof(dword);
+		}
+	}
+	if (!source)
+		return FALSE;
+	if (type) *type = resolvedType;
+	const LONG result = CopyVirtualRegistryValue(source, sourceBytes, data, dataBytes);
+	return result == ERROR_SUCCESS || result == ERROR_MORE_DATA;
+}
+
+static BOOL AnsiToWide(LPCSTR source, LPWSTR target, int capacity)
+{
+	if (!source || !target || capacity <= 0) return FALSE;
+	return MultiByteToWideChar(CP_ACP, 0, source, -1, target, capacity) > 0;
+}
+
+static BOOL WideToAnsiValue(DWORD type, const BYTE* wideData, DWORD wideBytes,
+	LPBYTE data, LPDWORD dataBytes)
+{
+	if (type != REG_SZ)
+	{
+		const LONG result = CopyVirtualRegistryValue(wideData, wideBytes, data, dataBytes);
+		return result == ERROR_SUCCESS;
+	}
+	const int chars = static_cast<int>(wideBytes / sizeof(WCHAR));
+	const int needed = WideCharToMultiByte(CP_ACP, 0,
+		reinterpret_cast<LPCWCH>(wideData), chars, NULL, 0, NULL, NULL);
+	if (needed <= 0 || !dataBytes) return FALSE;
+	if (!data || *dataBytes < static_cast<DWORD>(needed))
+	{
+		if (data && *dataBytes)
+		{
+			const int writable = WideCharToMultiByte(CP_ACP, 0,
+				reinterpret_cast<LPCWCH>(wideData), chars,
+				reinterpret_cast<LPSTR>(data), *dataBytes, NULL, NULL);
+			UNREFERENCED_PARAMETER(writable);
+		}
+		*dataBytes = needed;
+		return data ? FALSE : TRUE;
+	}
+	WideCharToMultiByte(CP_ACP, 0, reinterpret_cast<LPCWCH>(wideData), chars,
+		reinterpret_cast<LPSTR>(data), *dataBytes, NULL, NULL);
+	*dataBytes = needed;
+	return TRUE;
+}
+
+static BOOL QueryVirtualRegistryValueW(CHookWinsock* hook, HKEY root,
+	LPCWSTR subKey, LPCWSTR valueName, DWORD* type, LPBYTE data, LPDWORD dataBytes)
+{
+	DWORD kind = 0;
+	std::wstring path;
+	if (!ResolveTimezoneRegistryPath(hook, root, subKey, &kind, path)) return FALSE;
+	ProxyTimezonePayload payload = {};
+	if (!ReadTimezoneSnapshot(payload)) return FALSE;
+	return BuildVirtualRegistryValue(payload, kind, valueName, type, data, dataBytes);
+}
+
+static SystemProxyRegistry::Value SystemProxyValue(HKEY key, LPCWSTR subKey, LPCWSTR valueName)
+{
+	if (!g_pHookWinsock || !g_pHookWinsock->IsSystemProxyIsolationEnabled())
+		return SystemProxyRegistry::Value::Pass;
+	DWORD kind = 0;
+	std::wstring path;
+	ResolveTimezoneRegistryPath(g_pHookWinsock, key, subKey, &kind, path);
+	return SystemProxyRegistry::Classify(kind, valueName);
+}
+
+template<class Query>
+static LONG ReadSystemProxyValue(SystemProxyRegistry::Value value, DWORD flags,
+	LPDWORD type, PVOID data, LPDWORD dataBytes, Query query)
+{
+	using SystemProxyRegistry::Value;
+	// These RegGetValue view flags are absent from the XP toolset headers.
+	const DWORD registryViews = 0x00010000 | 0x00020000;
+	if ((flags & registryViews) == registryViews) return query(type);
+	const DWORD capacity = data && dataBytes ? *dataBytes : 0;
+	LONG result = ERROR_SUCCESS;
+	if (value == Value::Disabled)
+	{
+		if (data && !dataBytes) result = ERROR_INVALID_PARAMETER;
+		else if ((flags & RRF_RT_ANY) && !(flags & RRF_RT_REG_DWORD))
+			result = ERROR_UNSUPPORTED_TYPE;
+		else
+		{
+			const DWORD disabled = 0;
+			if (type) *type = REG_DWORD;
+			if (dataBytes)
+				result = CopyVirtualRegistryValue(reinterpret_cast<const BYTE*>(&disabled), sizeof(disabled),
+					static_cast<LPBYTE>(data), dataBytes);
+		}
+	}
+	else if (value == Value::Missing)
+		result = ERROR_FILE_NOT_FOUND;
+	else
+	{
+		DWORD observedType = 0;
+		result = query(type ? type : &observedType);
+		if (result == ERROR_SUCCESS && dataBytes)
+			SystemProxyRegistry::MaskConnectionFlags(type ? *type : observedType, data, *dataBytes, capacity);
+	}
+	if (result != ERROR_SUCCESS && capacity && (flags & RRF_ZEROONFAILURE)) ZeroMemory(data, capacity);
+	return result;
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegOpenKeyExW,
+	(HKEY key, LPCWSTR subKey, DWORD options, REGSAM sam, PHKEY result))
+{
+	const LONG error = Original_RegOpenKeyExW(key, subKey, options, sam, result);
+	if (error == ERROR_SUCCESS && result && g_pHookWinsock)
+		g_pHookWinsock->TrackTimezoneRegistryHandle(*result, key, subKey ? subKey : L"");
+	return error;
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegOpenKeyW,
+	(HKEY key, LPCWSTR subKey, PHKEY result))
+{
+	const LONG error = Original_RegOpenKeyW(key, subKey, result);
+	if (error == ERROR_SUCCESS && result && g_pHookWinsock)
+		g_pHookWinsock->TrackTimezoneRegistryHandle(*result, key, subKey ? subKey : L"");
+	return error;
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegOpenKeyExA,
+	(HKEY key, LPCSTR subKey, DWORD options, REGSAM sam, PHKEY result))
+{
+	const LONG error = Original_RegOpenKeyExA(key, subKey, options, sam, result);
+	if (error == ERROR_SUCCESS && result && g_pHookWinsock)
+	{
+		WCHAR wide[512] = L"";
+		if (!subKey || AnsiToWide(subKey, wide, _countof(wide)))
+			g_pHookWinsock->TrackTimezoneRegistryHandle(*result, key, wide);
+	}
+	return error;
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegOpenKeyA,
+	(HKEY key, LPCSTR subKey, PHKEY result))
+{
+	const LONG error = Original_RegOpenKeyA(key, subKey, result);
+	if (error == ERROR_SUCCESS && result && g_pHookWinsock)
+	{
+		WCHAR wide[512] = L"";
+		if (!subKey || AnsiToWide(subKey, wide, _countof(wide)))
+			g_pHookWinsock->TrackTimezoneRegistryHandle(*result, key, wide);
+	}
+	return error;
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegCloseKey, (HKEY key))
+{
+	// Remove tracking before Windows can reuse the closed handle's value.
+	if (g_pHookWinsock) g_pHookWinsock->UntrackTimezoneRegistryHandle(key);
+	return Original_RegCloseKey(key);
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegCreateKeyExW,
+	(HKEY key, LPCWSTR subKey, DWORD reserved, LPWSTR keyClass, DWORD options, REGSAM sam,
+	 LPSECURITY_ATTRIBUTES attributes, PHKEY result, LPDWORD disposition))
+{
+	const LONG error = Original_RegCreateKeyExW(key, subKey, reserved, keyClass, options, sam, attributes, result, disposition);
+	if (error == ERROR_SUCCESS && result && g_pHookWinsock)
+		g_pHookWinsock->TrackTimezoneRegistryHandle(*result, key, subKey ? subKey : L"");
+	return error;
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegCreateKeyExA,
+	(HKEY key, LPCSTR subKey, DWORD reserved, LPSTR keyClass, DWORD options, REGSAM sam,
+	 LPSECURITY_ATTRIBUTES attributes, PHKEY result, LPDWORD disposition))
+{
+	const LONG error = Original_RegCreateKeyExA(key, subKey, reserved, keyClass, options, sam, attributes, result, disposition);
+	if (error == ERROR_SUCCESS && result && g_pHookWinsock)
+	{
+		WCHAR wide[512] = L"";
+		if (!subKey || AnsiToWide(subKey, wide, _countof(wide)))
+			g_pHookWinsock->TrackTimezoneRegistryHandle(*result, key, wide);
+	}
+	return error;
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegQueryValueExW,
+	(HKEY key, LPCWSTR valueName, LPDWORD reserved, LPDWORD type, LPBYTE data, LPDWORD dataBytes))
+{
+	if (reserved) return Original_RegQueryValueExW(key, valueName, reserved, type, data, dataBytes);
+	const auto value = SystemProxyValue(key, NULL, valueName);
+	if (value != SystemProxyRegistry::Value::Pass)
+		return ReadSystemProxyValue(value, 0, type, data, dataBytes, [&](LPDWORD resultType) {
+			return Original_RegQueryValueExW(key, valueName, reserved, resultType, data, dataBytes);
+		});
+	if (g_pHookWinsock && dataBytes)
+	{
+		const DWORD capacity = data ? *dataBytes : 0;
+		if (QueryVirtualRegistryValueW(g_pHookWinsock, key, NULL,
+			valueName, type, data, dataBytes))
+			return data && capacity < *dataBytes ? ERROR_MORE_DATA : ERROR_SUCCESS;
+	}
+	return Original_RegQueryValueExW(key, valueName, reserved, type, data, dataBytes);
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegQueryValueExA,
+	(HKEY key, LPCSTR valueName, LPDWORD reserved, LPDWORD type, LPBYTE data, LPDWORD dataBytes))
+{
+	if (reserved) return Original_RegQueryValueExA(key, valueName, reserved, type, data, dataBytes);
+	WCHAR wideName[256] = L"";
+	if (g_pHookWinsock && valueName && AnsiToWide(valueName, wideName, _countof(wideName)))
+	{
+		const auto value = SystemProxyValue(key, NULL, wideName);
+		if (value != SystemProxyRegistry::Value::Pass)
+			return ReadSystemProxyValue(value, 0, type, data, dataBytes, [&](LPDWORD resultType) {
+				return Original_RegQueryValueExA(key, valueName, reserved, resultType, data, dataBytes);
+			});
+		DWORD wideType = 0, wideBytes = 0;
+		if (QueryVirtualRegistryValueW(g_pHookWinsock, key, NULL, wideName,
+			&wideType, NULL, &wideBytes))
+		{
+			BYTE wideData[1024] = {};
+			if (wideBytes <= sizeof(wideData) &&
+				QueryVirtualRegistryValueW(g_pHookWinsock, key, NULL, wideName,
+					&wideType, wideData, &wideBytes))
+			{
+				if (type) *type = wideType;
+				if (WideToAnsiValue(wideType, wideData, wideBytes, data, dataBytes))
+					return ERROR_SUCCESS;
+				return ERROR_MORE_DATA;
+			}
+		}
+	}
+	return Original_RegQueryValueExA(key, valueName, reserved, type, data, dataBytes);
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegGetValueW,
+	(HKEY key, LPCWSTR subKey, LPCWSTR valueName, DWORD flags, LPDWORD type, PVOID data, LPDWORD dataBytes))
+{
+	const auto value = SystemProxyValue(key, subKey, valueName);
+	if (value != SystemProxyRegistry::Value::Pass)
+		return ReadSystemProxyValue(value, flags, type, data, dataBytes, [&](LPDWORD resultType) {
+			return Original_RegGetValueW(key, subKey, valueName, flags, resultType, data, dataBytes);
+		});
+	if (g_pHookWinsock && valueName)
+	{
+		BYTE virtualData[1024] = {};
+		DWORD virtualType = 0, virtualBytes = sizeof(virtualData);
+		if (QueryVirtualRegistryValueW(g_pHookWinsock, key, subKey, valueName,
+			&virtualType, virtualData, &virtualBytes))
+		{
+			const DWORD typeFlag = virtualType == REG_SZ ? RRF_RT_REG_SZ :
+				virtualType == REG_DWORD ? RRF_RT_REG_DWORD : RRF_RT_REG_BINARY;
+			if ((flags & RRF_RT_ANY) && !(flags & typeFlag))
+			{
+				if (data && dataBytes && (flags & RRF_ZEROONFAILURE)) ZeroMemory(data, *dataBytes);
+				return ERROR_UNSUPPORTED_TYPE;
+			}
+			if (type) *type = virtualType;
+			if (!dataBytes) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
+			if (!data || *dataBytes < virtualBytes)
+			{
+				if (data && *dataBytes && (flags & RRF_ZEROONFAILURE)) ZeroMemory(data, *dataBytes);
+				*dataBytes = virtualBytes;
+				return data ? ERROR_MORE_DATA : ERROR_SUCCESS;
+			}
+			memcpy(data, virtualData, virtualBytes); *dataBytes = virtualBytes; return ERROR_SUCCESS;
+		}
+	}
+	return Original_RegGetValueW(key, subKey, valueName, flags, type, data, dataBytes);
+}
+
+MyDetourProc(has_Return, LONG, WINAPI, RegGetValueA,
+	(HKEY key, LPCSTR subKey, LPCSTR valueName, DWORD flags, LPDWORD type, PVOID data, LPDWORD dataBytes))
+{
+	WCHAR wideSubKey[512] = L"", wideName[256] = L"";
+	if (valueName && AnsiToWide(valueName, wideName, _countof(wideName)) &&
+		(!subKey || AnsiToWide(subKey, wideSubKey, _countof(wideSubKey))))
+	{
+		const auto value = SystemProxyValue(key, subKey ? wideSubKey : NULL, wideName);
+		if (value != SystemProxyRegistry::Value::Pass)
+			return ReadSystemProxyValue(value, flags, type, data, dataBytes, [&](LPDWORD resultType) {
+				return Original_RegGetValueA(key, subKey, valueName, flags, resultType, data, dataBytes);
+			});
+		DWORD virtualType = 0, virtualBytes = sizeof(BYTE) * 1024;
+		BYTE virtualData[1024] = {};
+		if (QueryVirtualRegistryValueW(g_pHookWinsock, key, subKey ? wideSubKey : NULL,
+			wideName, &virtualType, virtualData, &virtualBytes))
+		{
+			const DWORD typeFlag = virtualType == REG_SZ ? RRF_RT_REG_SZ :
+				virtualType == REG_DWORD ? RRF_RT_REG_DWORD : RRF_RT_REG_BINARY;
+			if ((flags & RRF_RT_ANY) && !(flags & typeFlag))
+			{
+				if (data && dataBytes && (flags & RRF_ZEROONFAILURE)) ZeroMemory(data, *dataBytes);
+				return ERROR_UNSUPPORTED_TYPE;
+			}
+			if (type) *type = virtualType;
+			if (!dataBytes) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
+			const DWORD capacity = data ? *dataBytes : 0;
+			const bool success = WideToAnsiValue(virtualType, virtualData, virtualBytes,
+				reinterpret_cast<LPBYTE>(data), dataBytes) != FALSE;
+			if (!success && data && capacity && (flags & RRF_ZEROONFAILURE))
+				ZeroMemory(data, capacity);
+			return success ? ERROR_SUCCESS : ERROR_MORE_DATA;
+		}
+	}
+	return Original_RegGetValueA(key, subKey, valueName, flags, type, data, dataBytes);
+}
+
+MyDetourProc(has_Return, DWORD, WINAPI, GetTimeZoneInformation,
+	(LPTIME_ZONE_INFORMATION info))
+{
+	ProxyTimezonePayload payload = {};
+	if (!ReadTimezoneSnapshot(payload) || !info)
+		return Original_GetTimeZoneInformation(info);
+	BuildVirtualTimeZone(payload, *info);
+	return GetVirtualTimeZoneId(payload);
+}
+
+MyDetourProc(has_Return, DWORD, WINAPI, GetDynamicTimeZoneInformation,
+	(LPProxyDynamicTimeZoneInformation info))
+{
+	ProxyTimezonePayload payload = {};
+	if (!ReadTimezoneSnapshot(payload) || !info)
+		return Original_GetDynamicTimeZoneInformation(info);
+	BuildVirtualDynamicTimeZone(payload, *info);
+	return GetVirtualTimeZoneId(payload);
+}
+
+MyDetourProc(has_Return, BOOL, WINAPI, GetTimeZoneInformationForYear,
+	(USHORT year, const ProxyDynamicTimeZoneInformation* dynamicZone,
+	LPTIME_ZONE_INFORMATION info))
+{
+	ProxyTimezonePayload payload = {};
+	if (!ReadTimezoneSnapshot(payload) || !info || dynamicZone)
+		return Original_GetTimeZoneInformationForYear(year, dynamicZone, info);
+	ProxyDynamicTimeZoneInformation target = {};
+	BuildVirtualDynamicTimeZone(payload, target);
+	return Original_GetTimeZoneInformationForYear(year, &target, info);
+}
+
+static bool ReadVirtualZoneForYear(const ProxyTimezonePayload& payload,
+	WORD year, TIME_ZONE_INFORMATION& zone)
+{
+	ProxyDynamicTimeZoneInformation target = {};
+	BuildVirtualDynamicTimeZone(payload, target);
+	TIME_ZONE_INFORMATION rules = {};
+	if (Original_GetTimeZoneInformationForYear)
+	{
+		if (!Original_GetTimeZoneInformationForYear(year, &target, &rules)) return false;
+		zone = rules;
+		return true;
+	}
+	if (!Original_RegOpenKeyExW || !Original_RegQueryValueExW || !Original_RegCloseKey)
+		return false;
+
+	// Legacy Windows can read the same per-zone registry values directly.
+	WCHAR path[256];
+	swprintf_s(path, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\%s\\Dynamic DST", payload.timeZoneKeyName);
+	HKEY key = NULL;
+	if (Original_RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+		return false;
+	auto read = [key](LPCWSTR name, DWORD expected, void* value, DWORD size) {
+		DWORD type = 0;
+		DWORD bytes = size;
+		return Original_RegQueryValueExW(key, name, NULL, &type, static_cast<BYTE*>(value), &bytes) == ERROR_SUCCESS &&
+			bytes == size && type == expected;
+	};
+	DWORD first = 0, last = 0;
+	bool found = false;
+	struct { LONG bias, standardBias, daylightBias; SYSTEMTIME standardDate, daylightDate; } tzi = {};
+	if (read(L"FirstEntry", REG_DWORD, &first, sizeof(first)) &&
+		read(L"LastEntry", REG_DWORD, &last, sizeof(last)) && first <= last)
+	{
+		WCHAR name[16];
+		swprintf_s(name, L"%lu", max(first, min(last, static_cast<DWORD>(year))));
+		if (read(name, REG_BINARY, &tzi, sizeof(tzi)))
+		{
+			found = true;
+			zone.Bias = tzi.bias;
+			zone.StandardBias = tzi.standardBias;
+			zone.DaylightBias = tzi.daylightBias;
+			zone.StandardDate = tzi.standardDate;
+			zone.DaylightDate = tzi.daylightDate;
+		}
+	}
+	Original_RegCloseKey(key);
+	return found;
+}
+
+static void LoadVirtualZoneForYear(const ProxyTimezonePayload& payload,
+	WORD year, TIME_ZONE_INFORMATION& zone)
+{
+	if (!year || payload.dynamicDaylightTimeDisabled) return;
+	EnterCriticalSection(&g_timezoneYearsLock);
+	for (const auto& entry : g_timezoneYears)
+	{
+		if (entry.year != year) continue;
+		zone = entry.rules;
+		LeaveCriticalSection(&g_timezoneYearsLock);
+		return;
+	}
+	LeaveCriticalSection(&g_timezoneYearsLock);
+
+	if (!ReadVirtualZoneForYear(payload, year, zone)) return;
+	EnterCriticalSection(&g_timezoneYearsLock);
+	g_timezoneYears[g_nextTimezoneYear] = {year, zone};
+	g_nextTimezoneYear = (g_nextTimezoneYear + 1) % _countof(g_timezoneYears);
+	LeaveCriticalSection(&g_timezoneYearsLock);
+}
+
+static BOOL ConvertVirtualUtc(const ProxyTimezonePayload& payload,
+	const SYSTEMTIME* utc, SYSTEMTIME* local, TIME_ZONE_INFORMATION& rules);
+
+MyDetourProc(has_Return, BOOL, WINAPI, SystemTimeToTzSpecificLocalTime,
+	(const TIME_ZONE_INFORMATION* zone, const SYSTEMTIME* utc, LPSYSTEMTIME localTime))
+{
+	ProxyTimezonePayload payload = {};
+	if (!zone && ReadTimezoneSnapshot(payload))
+	{
+		TIME_ZONE_INFORMATION virtualZone = {};
+		BuildVirtualTimeZone(payload, virtualZone);
+		return ConvertVirtualUtc(payload, utc, localTime, virtualZone);
+	}
+	return Original_SystemTimeToTzSpecificLocalTime(zone, utc, localTime);
+}
+
+MyDetourProc(has_Return, BOOL, WINAPI, TzSpecificLocalTimeToSystemTime,
+	(const TIME_ZONE_INFORMATION* zone, const SYSTEMTIME* localTime, LPSYSTEMTIME utc))
+{
+	ProxyTimezonePayload payload = {};
+	if (!zone && ReadTimezoneSnapshot(payload))
+	{
+		TIME_ZONE_INFORMATION virtualZone = {};
+		BuildVirtualTimeZone(payload, virtualZone);
+		if (localTime) LoadVirtualZoneForYear(payload, localTime->wYear, virtualZone);
+		return Original_TzSpecificLocalTimeToSystemTime(&virtualZone, localTime, utc);
+	}
+	return Original_TzSpecificLocalTimeToSystemTime(zone, localTime, utc);
+}
+
+MyDetourProc(has_Return, BOOL, WINAPI, SystemTimeToTzSpecificLocalTimeEx,
+	(const ProxyDynamicTimeZoneInformation* zone, const SYSTEMTIME* utc, LPSYSTEMTIME localTime))
+{
+	ProxyTimezonePayload payload = {};
+	if (!zone && ReadTimezoneSnapshot(payload))
+	{
+		ProxyDynamicTimeZoneInformation virtualZone = {};
+		BuildVirtualDynamicTimeZone(payload, virtualZone);
+		return Original_SystemTimeToTzSpecificLocalTimeEx(&virtualZone, utc, localTime);
+	}
+	return Original_SystemTimeToTzSpecificLocalTimeEx(zone, utc, localTime);
+}
+
+MyDetourProc(has_Return, BOOL, WINAPI, TzSpecificLocalTimeToSystemTimeEx,
+	(const ProxyDynamicTimeZoneInformation* zone, const SYSTEMTIME* localTime, LPSYSTEMTIME utc))
+{
+	ProxyTimezonePayload payload = {};
+	if (!zone && ReadTimezoneSnapshot(payload))
+	{
+		ProxyDynamicTimeZoneInformation virtualZone = {};
+		BuildVirtualDynamicTimeZone(payload, virtualZone);
+		return Original_TzSpecificLocalTimeToSystemTimeEx(&virtualZone, localTime, utc);
+	}
+	return Original_TzSpecificLocalTimeToSystemTimeEx(zone, localTime, utc);
+}
+
+static BOOL ConvertVirtualUtc(const ProxyTimezonePayload& payload,
+	const SYSTEMTIME* utc, SYSTEMTIME* local, TIME_ZONE_INFORMATION& rules)
+{
+	if (!utc || !local)
+		return Original_SystemTimeToTzSpecificLocalTime(&rules, utc, local);
+	SYSTEMTIME date = {};
+	ProxyDynamicTimeZoneInformation target = {};
+	BuildVirtualDynamicTimeZone(payload, target);
+	const BOOL guessed = Original_SystemTimeToTzSpecificLocalTimeEx
+		? Original_SystemTimeToTzSpecificLocalTimeEx(&target, utc, &date)
+		: Original_SystemTimeToTzSpecificLocalTime(&rules, utc, &date);
+	if (!guessed)
+		return FALSE;
+	LoadVirtualZoneForYear(payload, date.wYear, rules);
+	if (!Original_SystemTimeToTzSpecificLocalTime(&rules, utc, local))
+		return FALSE;
+	if (local->wYear == date.wYear)
+		return TRUE;
+	LoadVirtualZoneForYear(payload, local->wYear, rules);
+	return Original_SystemTimeToTzSpecificLocalTime(&rules, utc, local);
+}
+
+static const LONGLONG timezoneTicksPerMinute = 60LL * 10000000;
+
+static LONGLONG TimezoneFileTicks(const FILETIME& time)
+{
+	return (static_cast<LONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+static bool TransitionUtcTicks(SYSTEMTIME rule, WORD year, LONG bias, LONGLONG& result)
+{
+	FILETIME converted = {};
+	if (!rule.wYear)
+	{
+		const WORD week = rule.wDay;
+		const WORD weekday = rule.wDayOfWeek;
+		rule.wYear = year;
+		rule.wDay = 1;
+		SYSTEMTIME first = {};
+		if (!SystemTimeToFileTime(&rule, &converted) || !FileTimeToSystemTime(&converted, &first))
+			return false;
+		rule.wDay = static_cast<WORD>(1 + (weekday + 7 - first.wDayOfWeek) % 7 + (week - 1) * 7);
+		if (!SystemTimeToFileTime(&rule, &converted))
+			rule.wDay -= 7;
+	}
+	if (!SystemTimeToFileTime(&rule, &converted))
+		return false;
+	result = TimezoneFileTicks(converted) + bias * timezoneTicksPerMinute;
+	return true;
+}
+
+static DWORD GetVirtualTimeZoneId(const ProxyTimezonePayload& payload)
+{
+	if (payload.dynamicDaylightTimeDisabled || !payload.daylightDate.wMonth)
+		return TIME_ZONE_ID_UNKNOWN;
+	FILETIME utc = {};
+	GetSystemTimeAsFileTime(&utc);
+	const LONGLONG now = TimezoneFileTicks(utc);
+	const LONG standardBias = payload.bias + payload.standardBias;
+	const LONG daylightBias = payload.bias + payload.daylightBias;
+	const ULONGLONG standardLocal = now - standardBias * timezoneTicksPerMinute;
+	FILETIME local = {static_cast<DWORD>(standardLocal), static_cast<DWORD>(standardLocal >> 32)};
+	SYSTEMTIME date = {};
+	LONGLONG start = 0, end = 0;
+	// On some Windows builds the original timezone conversions call the
+	// current-zone exports internally. Classify this UTC instant without
+	// entering those exports again, including either side of a repeated hour.
+	if (!FileTimeToSystemTime(&local, &date) ||
+		!TransitionUtcTicks(payload.daylightDate, date.wYear, standardBias, start) ||
+		!TransitionUtcTicks(payload.standardDate, date.wYear, daylightBias, end))
+		return TIME_ZONE_ID_UNKNOWN;
+	const bool daylight = start < end ? now >= start && now < end : now >= start || now < end;
+	return daylight ? TIME_ZONE_ID_DAYLIGHT : TIME_ZONE_ID_STANDARD;
+}
+
+static BOOL AdjustFileTimeForVirtualZone(const ProxyTimezonePayload& payload,
+	const FILETIME* source, LPFILETIME target, BOOL toLocal)
+{
+	if (!source || !target)
+	{
+		SetLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	ULARGE_INTEGER value = {};
+	value.LowPart = source->dwLowDateTime;
+	value.HighPart = source->dwHighDateTime;
+	const DWORD zoneId = GetVirtualTimeZoneId(payload);
+	if (zoneId == TIME_ZONE_ID_INVALID)
+	{
+		SetLastError(ERROR_INVALID_DATA);
+		return FALSE;
+	}
+	const LONG activeBias = payload.bias +
+		(zoneId == TIME_ZONE_ID_DAYLIGHT ? payload.daylightBias : payload.standardBias);
+	const LONGLONG delta = static_cast<LONGLONG>(activeBias) * 60LL * 10000000LL;
+	if (toLocal)
+	{
+		if (delta >= 0)
+		{
+			const ULONGLONG amount = static_cast<ULONGLONG>(delta);
+			if (value.QuadPart < amount)
+			{
+				SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+				return FALSE;
+			}
+			value.QuadPart -= amount;
+		}
+		else
+		{
+			const ULONGLONG amount = static_cast<ULONGLONG>(-delta);
+			if (value.QuadPart > MAXULONGLONG - amount)
+			{
+				SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+				return FALSE;
+			}
+			value.QuadPart += amount;
+		}
+	}
+	else if (delta >= 0)
+	{
+		const ULONGLONG amount = static_cast<ULONGLONG>(delta);
+		if (value.QuadPart > MAXULONGLONG - amount)
+		{
+			SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+			return FALSE;
+		}
+		value.QuadPart += amount;
+	}
+	else
+	{
+		const ULONGLONG amount = static_cast<ULONGLONG>(-delta);
+		if (value.QuadPart < amount)
+		{
+			SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+			return FALSE;
+		}
+		value.QuadPart -= amount;
+	}
+	target->dwLowDateTime = value.LowPart;
+	target->dwHighDateTime = value.HighPart;
+	return TRUE;
+}
+
+MyDetourProc(has_Return, BOOL, WINAPI, FileTimeToLocalFileTime,
+	(const FILETIME* fileTime, LPFILETIME localFileTime))
+{
+	ProxyTimezonePayload payload = {};
+	if (!ReadTimezoneSnapshot(payload))
+		return Original_FileTimeToLocalFileTime(fileTime, localFileTime);
+	return AdjustFileTimeForVirtualZone(payload, fileTime, localFileTime, TRUE);
+}
+
+MyDetourProc(has_Return, BOOL, WINAPI, LocalFileTimeToFileTime,
+	(const FILETIME* localFileTime, LPFILETIME fileTime))
+{
+	ProxyTimezonePayload payload = {};
+	if (!ReadTimezoneSnapshot(payload))
+		return Original_LocalFileTimeToFileTime(localFileTime, fileTime);
+	return AdjustFileTimeForVirtualZone(payload, localFileTime, fileTime, FALSE);
+}
+
+MyDetourProc(has_Return, VOID, WINAPI, GetLocalTime, (LPSYSTEMTIME localTime))
+{
+	ProxyTimezonePayload payload = {};
+	if (!ReadTimezoneSnapshot(payload) || !localTime)
+	{
+		Original_GetLocalTime(localTime);
+		return;
+	}
+	SYSTEMTIME utc = {};
+	GetSystemTime(&utc);
+	if (Original_SystemTimeToTzSpecificLocalTimeEx)
+	{
+		ProxyDynamicTimeZoneInformation dynamicZone = {};
+		BuildVirtualDynamicTimeZone(payload, dynamicZone);
+		if (Original_SystemTimeToTzSpecificLocalTimeEx(&dynamicZone, &utc, localTime))
+			return;
+	}
+	TIME_ZONE_INFORMATION zone = {};
+	BuildVirtualTimeZone(payload, zone);
+	if (!ConvertVirtualUtc(payload, &utc, localTime, zone))
+		Original_GetLocalTime(localTime);
+}
+
+static WCHAR g_activeControlSetZonePath[64] = {};
+
+BOOL CHookWinsock::PrepareTimezoneHooks()
+{
+	m_timezoneBindingCount = 0;
+	m_timezoneRegistryBindingCount = 0;
+	if (!m_timezoneAvailable)
+		return FALSE;
+	HMODULE module = GetModuleHandleA(m_ModuleName[HOOKMODULE_KERNEL32]);
+	if (!module)
+		return FALSE;
+	auto add = [&](const char* name, PVOID replacement, PVOID* original) -> BOOL {
+		PVOID target = reinterpret_cast<PVOID>(GetProcAddress(module, name));
+		if (!target)
+			return FALSE;
+		*original = target;
+		m_timezoneBindings[m_timezoneBindingCount].original = original;
+		m_timezoneBindings[m_timezoneBindingCount].replacement = replacement;
+		++m_timezoneBindingCount;
+		return TRUE;
+	};
+	// These exports existed on the XP path. Dynamic timezone information is
+	// optional and is added only when the host exports it.
+	if (!add("GetTimeZoneInformation", reinterpret_cast<PVOID>(hook_GetTimeZoneInformation),
+		reinterpret_cast<PVOID*>(&Original_GetTimeZoneInformation)) ||
+		!add("GetLocalTime", reinterpret_cast<PVOID>(hook_GetLocalTime),
+			reinterpret_cast<PVOID*>(&Original_GetLocalTime)) ||
+		!add("SystemTimeToTzSpecificLocalTime", reinterpret_cast<PVOID>(hook_SystemTimeToTzSpecificLocalTime),
+			reinterpret_cast<PVOID*>(&Original_SystemTimeToTzSpecificLocalTime)) ||
+		!add("TzSpecificLocalTimeToSystemTime", reinterpret_cast<PVOID>(hook_TzSpecificLocalTimeToSystemTime),
+			reinterpret_cast<PVOID*>(&Original_TzSpecificLocalTimeToSystemTime)))
+	{
+		m_timezoneBindingCount = 0;
+		return FALSE;
+	}
+	if (GetProcAddress(module, "GetDynamicTimeZoneInformation"))
+		add("GetDynamicTimeZoneInformation", reinterpret_cast<PVOID>(hook_GetDynamicTimeZoneInformation),
+			reinterpret_cast<PVOID*>(&Original_GetDynamicTimeZoneInformation));
+	if (GetProcAddress(module, "GetTimeZoneInformationForYear"))
+		add("GetTimeZoneInformationForYear", reinterpret_cast<PVOID>(hook_GetTimeZoneInformationForYear),
+			reinterpret_cast<PVOID*>(&Original_GetTimeZoneInformationForYear));
+	if (GetProcAddress(module, "SystemTimeToTzSpecificLocalTimeEx"))
+		add("SystemTimeToTzSpecificLocalTimeEx", reinterpret_cast<PVOID>(hook_SystemTimeToTzSpecificLocalTimeEx),
+			reinterpret_cast<PVOID*>(&Original_SystemTimeToTzSpecificLocalTimeEx));
+	if (GetProcAddress(module, "TzSpecificLocalTimeToSystemTimeEx"))
+		add("TzSpecificLocalTimeToSystemTimeEx", reinterpret_cast<PVOID>(hook_TzSpecificLocalTimeToSystemTimeEx),
+			reinterpret_cast<PVOID*>(&Original_TzSpecificLocalTimeToSystemTimeEx));
+	if (GetProcAddress(module, "FileTimeToLocalFileTime"))
+		add("FileTimeToLocalFileTime", reinterpret_cast<PVOID>(hook_FileTimeToLocalFileTime),
+			reinterpret_cast<PVOID*>(&Original_FileTimeToLocalFileTime));
+	if (GetProcAddress(module, "LocalFileTimeToFileTime"))
+		add("LocalFileTimeToFileTime", reinterpret_cast<PVOID>(hook_LocalFileTimeToFileTime),
+			reinterpret_cast<PVOID*>(&Original_LocalFileTimeToFileTime));
+	return TRUE;
+}
+
+void CHookWinsock::PrepareRegistryHooks()
+{
+	m_timezoneRegistryBindingCount = 0;
+	HKEY select = NULL;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Select", 0, KEY_QUERY_VALUE, &select) == ERROR_SUCCESS)
+	{
+		DWORD index = 0, type = 0, size = sizeof(index);
+		if (RegQueryValueExW(select, L"Current", NULL, &type, reinterpret_cast<BYTE*>(&index), &size) == ERROR_SUCCESS &&
+			type == REG_DWORD && size == sizeof(index) && index > 0 && index < 1000)
+			swprintf_s(g_activeControlSetZonePath, L"SYSTEM\\ControlSet%03lu\\Control\\TimeZoneInformation", index);
+		RegCloseKey(select);
+	}
+	HMODULE advapi = GetModuleHandleA("Advapi32.dll");
+	HMODULE kernelBase = IsWin8OrLater() ? GetModuleHandleA("KernelBase.dll") : NULL;
+	if (advapi)
+	{
+		auto addRegistry = [&](const char* name, PVOID replacement, PVOID* original) {
+			PVOID target = kernelBase ? reinterpret_cast<PVOID>(GetProcAddress(kernelBase, name)) : NULL;
+			if (!target) target = reinterpret_cast<PVOID>(GetProcAddress(advapi, name));
+			if (!target || m_timezoneRegistryBindingCount >= _countof(m_timezoneRegistryBindings)) return;
+			*original = target;
+			m_timezoneRegistryBindings[m_timezoneRegistryBindingCount].original = original;
+			m_timezoneRegistryBindings[m_timezoneRegistryBindingCount].replacement = replacement;
+			++m_timezoneRegistryBindingCount;
+		};
+		addRegistry("RegOpenKeyExW", reinterpret_cast<PVOID>(hook_RegOpenKeyExW), reinterpret_cast<PVOID*>(&Original_RegOpenKeyExW));
+		addRegistry("RegOpenKeyW", reinterpret_cast<PVOID>(hook_RegOpenKeyW), reinterpret_cast<PVOID*>(&Original_RegOpenKeyW));
+		addRegistry("RegOpenKeyExA", reinterpret_cast<PVOID>(hook_RegOpenKeyExA), reinterpret_cast<PVOID*>(&Original_RegOpenKeyExA));
+		addRegistry("RegOpenKeyA", reinterpret_cast<PVOID>(hook_RegOpenKeyA), reinterpret_cast<PVOID*>(&Original_RegOpenKeyA));
+		if (m_isolateSystemProxy)
+		{
+			addRegistry("RegCreateKeyExW", reinterpret_cast<PVOID>(hook_RegCreateKeyExW), reinterpret_cast<PVOID*>(&Original_RegCreateKeyExW));
+			addRegistry("RegCreateKeyExA", reinterpret_cast<PVOID>(hook_RegCreateKeyExA), reinterpret_cast<PVOID*>(&Original_RegCreateKeyExA));
+		}
+		addRegistry("RegCloseKey", reinterpret_cast<PVOID>(hook_RegCloseKey), reinterpret_cast<PVOID*>(&Original_RegCloseKey));
+		addRegistry("RegQueryValueExW", reinterpret_cast<PVOID>(hook_RegQueryValueExW), reinterpret_cast<PVOID*>(&Original_RegQueryValueExW));
+		addRegistry("RegQueryValueExA", reinterpret_cast<PVOID>(hook_RegQueryValueExA), reinterpret_cast<PVOID*>(&Original_RegQueryValueExA));
+		addRegistry("RegGetValueW", reinterpret_cast<PVOID>(hook_RegGetValueW), reinterpret_cast<PVOID*>(&Original_RegGetValueW));
+		addRegistry("RegGetValueA", reinterpret_cast<PVOID>(hook_RegGetValueA), reinterpret_cast<PVOID*>(&Original_RegGetValueA));
+	}
+}
+
+BOOL CHookWinsock::ApplyTimezoneHooks(BOOL attach)
+{
+	if (attach == m_timezoneHooksInstalled) return TRUE;
+	DetourHookFailure failure = {};
+	const LONG error = attach ? InstallDetourHooks(m_timezoneBindings, m_timezoneBindingCount, &failure)
+		: RemoveDetourHooks(m_timezoneBindings, m_timezoneBindingCount, &failure);
+	if (error != NO_ERROR) return SetHookFailure(error, failure.stage, "Kernel32.dll", "timezone");
+	m_timezoneHooksInstalled = attach;
+	return TRUE;
+}
+
+BOOL CHookWinsock::ApplyRegistryHooks(BOOL attach)
+{
+	if (attach == m_timezoneRegistryHooksInstalled) return TRUE;
+	DetourHookFailure failure = {};
+	const LONG error = attach ? InstallDetourHooks(m_timezoneRegistryBindings, m_timezoneRegistryBindingCount, &failure)
+		: RemoveDetourHooks(m_timezoneRegistryBindings, m_timezoneRegistryBindingCount, &failure);
+	if (error != NO_ERROR) return SetHookFailure(error, failure.stage, "Advapi32.dll", "registry");
+	m_timezoneRegistryHooksInstalled = attach;
+	if (!attach) ClearTimezoneRegistryHandles();
+	return TRUE;
+}
+
+// Only the current-zone key describes machine state. Per-zone definitions,
+// including Dynamic DST and its year bounds, already belong to the requested
+// Windows zone on this machine and should retain their original registry view.
+static const wchar_t currentZonePath[] = L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation";
+
+static DWORD RegistryKeyKind(const std::wstring& path, bool systemProxy)
+{
+    if (_wcsicmp(path.c_str(), currentZonePath) == 0 ||
+        (g_activeControlSetZonePath[0] && _wcsicmp(path.c_str(), g_activeControlSetZonePath) == 0)) return 1;
+    if (systemProxy && !_wcsicmp(path.c_str(), SystemProxyRegistry::SettingsPath)) return SystemProxyRegistry::Settings;
+    if (systemProxy && !_wcsicmp(path.c_str(), SystemProxyRegistry::ConnectionsPath)) return SystemProxyRegistry::Connections;
+    return 0;
+}
+
+static bool ShouldTrackRegistryParent(const std::wstring& path, bool systemProxy)
+{
+	const LPCWSTR candidates[] = {currentZonePath, g_activeControlSetZonePath,
+		systemProxy ? SystemProxyRegistry::ConnectionsPath : L""};
+	for (LPCWSTR candidate : candidates)
+		if (!path.empty() && path.size() < wcslen(candidate) && candidate[path.size()] == L'\\' &&
+			_wcsnicmp(path.c_str(), candidate, path.size()) == 0)
+			return true;
+	return false;
+}
+
+BOOL CHookWinsock::LookupTimezoneRegistryHandle(HKEY handle, DWORD* kind,
+	WCHAR* path, DWORD pathCount)
+{
+	if (!kind || !path || !pathCount)
+		return FALSE;
+	*kind = 0;
+	path[0] = L'\0';
+	EnterCriticalSection(&m_timezoneRegistryLock);
+	for (size_t i = 0; i < _countof(m_timezoneRegistry); ++i)
+	{
+		if (m_timezoneRegistry[i].handle == handle)
+		{
+			*kind = m_timezoneRegistry[i].kind;
+			wcsncpy_s(path, pathCount, m_timezoneRegistry[i].path, _TRUNCATE);
+			LeaveCriticalSection(&m_timezoneRegistryLock);
+			return TRUE;
+		}
+	}
+	LeaveCriticalSection(&m_timezoneRegistryLock);
+	return FALSE;
+}
+
+BOOL CHookWinsock::TrackTimezoneRegistryHandle(HKEY handle, HKEY parent, LPCWSTR subKey)
+{
+	if (!handle || !subKey)
+		return FALSE;
+	WCHAR parentPath[512] = L"";
+	DWORD parentKind = 0;
+	if (parent == HKEY_CURRENT_USER && m_isolateSystemProxy)
+		wcscpy_s(parentPath, L"HKCU");
+	else if (parent != HKEY_LOCAL_MACHINE &&
+		!LookupTimezoneRegistryHandle(parent, &parentKind, parentPath, _countof(parentPath)))
+		return FALSE;
+	std::wstring path = parentPath;
+	if (!path.empty() && subKey[0]) path += L'\\';
+	path += subKey;
+	const DWORD kind = RegistryKeyKind(path, m_isolateSystemProxy);
+	if (!kind && !ShouldTrackRegistryParent(path, m_isolateSystemProxy))
+		return FALSE;
+	EnterCriticalSection(&m_timezoneRegistryLock);
+	size_t slot = _countof(m_timezoneRegistry);
+	for (size_t i = 0; i < _countof(m_timezoneRegistry); ++i)
+	{
+		if (m_timezoneRegistry[i].handle == handle) { slot = i; break; }
+		if (slot == _countof(m_timezoneRegistry) && !m_timezoneRegistry[i].handle) slot = i;
+	}
+	if (slot == _countof(m_timezoneRegistry))
+	{
+		LeaveCriticalSection(&m_timezoneRegistryLock);
+		return FALSE;
+	}
+	m_timezoneRegistry[slot].handle = handle;
+	m_timezoneRegistry[slot].kind = kind;
+	wcsncpy_s(m_timezoneRegistry[slot].path, path.c_str(), _TRUNCATE);
+	LeaveCriticalSection(&m_timezoneRegistryLock);
+	return TRUE;
+}
+
+void CHookWinsock::UntrackTimezoneRegistryHandle(HKEY handle)
+{
+	EnterCriticalSection(&m_timezoneRegistryLock);
+	for (size_t i = 0; i < _countof(m_timezoneRegistry); ++i)
+		if (m_timezoneRegistry[i].handle == handle)
+			ZeroMemory(&m_timezoneRegistry[i], sizeof(m_timezoneRegistry[i]));
+	LeaveCriticalSection(&m_timezoneRegistryLock);
+}
+
+void CHookWinsock::ClearTimezoneRegistryHandles()
+{
+	EnterCriticalSection(&m_timezoneRegistryLock);
+	ZeroMemory(m_timezoneRegistry, sizeof(m_timezoneRegistry));
+	LeaveCriticalSection(&m_timezoneRegistryLock);
 }
 
 BOOL CHookWinsock::HookWinsock()
@@ -2913,7 +4001,7 @@ BOOL CHookWinsock::HookWinsock()
 		}
 
 		//
-		if (m_psi.bHookCreateProcess)
+		if (m_psi.bHookCreateProcess || m_isolateSystemProxy)
 		{
 			//if(!CloneModule("Kernel32.dll", &m_CloneModule[HOOKMODULE_KERNEL32]))
 			//	break;
@@ -2936,19 +4024,53 @@ BOOL CHookWinsock::HookWinsock()
 #endif
 		}
 
-        if(BrowserQuicPolicy::Enabled()) {
-            // Prefer KernelBase's actual loader export; older systems fall
-            // back to Kernel32. Install one hook, independent of process APIs.
-            bool prepared=HookAPI(HOOKMODULE_LIBRARYLOADER,_EHF(LoadLibraryExW),"LoadLibraryExW",_HOOKFUNC(LoadLibraryExW),_TRAMPFUNC(LoadLibraryExW))
-                &&HookAPI(HOOKMODULE_WS2_32,_EHF(send),"send",_HOOKFUNC(send),_TRAMPFUNC(send))
-                &&HookAPI(HOOKMODULE_WS2_32,_EHF(WSASend),"WSASend",_HOOKFUNC(WSASend),_TRAMPFUNC(WSASend));
-            if(prepared && ApplyHooks(true))return TRUE;
-            // Optional compatibility must not prevent ordinary proxy injection.
-            // Failed Detours transactions have rolled back the entire batch.
-            for(int i=HOOKAPI_LoadLibraryExW;i<HOOKAPI_COUNT;++i)m_HookedInfo[i]={};
+		if (m_timezoneAvailable && !PrepareTimezoneHooks())
+		{
+			m_timezoneAvailable = FALSE;
+			PublishTimezoneSnapshot(m_timezonePayload, FALSE);
+		}
+		if (m_timezoneAvailable && !ApplyTimezoneHooks(TRUE))
+		{
+			// Timezone is optional. Keep the network transaction independent.
+			m_timezoneAvailable = FALSE;
+			m_timezoneBindingCount = 0;
+			PublishTimezoneSnapshot(m_timezonePayload, FALSE);
+		}
+
+        const bool quic = BrowserQuicPolicy::Enabled();
+        const bool loader = (quic || m_isolateSystemProxy) &&
+            HookAPI(HOOKMODULE_LIBRARYLOADER, _EHF(LoadLibraryExW), "LoadLibraryExW",
+                _HOOKFUNC(LoadLibraryExW), _TRAMPFUNC(LoadLibraryExW));
+        bool failed = m_isolateSystemProxy && !loader;
+        if (!failed && (m_timezoneAvailable || m_isolateSystemProxy))
+        {
+            PrepareRegistryHooks();
+            failed = !ApplyRegistryHooks(TRUE) && m_isolateSystemProxy;
+        }
+        if (!failed && quic)
+        {
+            const bool prepared = loader &&
+                HookAPI(HOOKMODULE_WS2_32, _EHF(send), "send", _HOOKFUNC(send), _TRAMPFUNC(send)) &&
+                HookAPI(HOOKMODULE_WS2_32, _EHF(WSASend), "WSASend", _HOOKFUNC(WSASend), _TRAMPFUNC(WSASend));
+            if (prepared && ApplyHooks(true))
+            {
+                RefreshSystemProxyApiHooks();
+                return TRUE;
+            }
+            m_HookedInfo[HOOKAPI_send] = {};
+            m_HookedInfo[HOOKAPI_WSASend] = {};
+            if (!m_isolateSystemProxy) m_HookedInfo[HOOKAPI_LoadLibraryExW] = {};
             BrowserQuicPolicy::SetupFailed();
         }
-        return ApplyHooks(true);
+        if (failed || !ApplyHooks(true))
+        {
+            ApplyRegistryHooks(FALSE);
+			if (m_timezoneHooksInstalled)
+				ApplyTimezoneHooks(FALSE);
+			return FALSE;
+		}
+        RefreshSystemProxyApiHooks();
+		return TRUE;
 	} while (FALSE);
 
 	return FALSE;

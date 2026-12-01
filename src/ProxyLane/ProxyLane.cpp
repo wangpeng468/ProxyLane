@@ -3,6 +3,7 @@
 
 #include "stdafx.h"
 #include "ConfigStorage.h"
+#include "../ProxyLaneHook/ProxyEnvironment.h"
 #include "ProxyLane.h"
 #include "ProxyLaneDlg.h"
 #include "Page3.h"
@@ -263,7 +264,15 @@ BOOL CProxyLaneApp::InitInstance()
 		if (!m_automationOptions.initialArguments.IsEmpty()) command += L" " + m_automationOptions.initialArguments;
 		STARTUPINFO startup = { sizeof(startup) }; PROCESS_INFORMATION process = {};
 		if (m_automationOptions.showWindow >= 0) { startup.dwFlags = STARTF_USESHOWWINDOW; startup.wShowWindow = static_cast<WORD>(m_automationOptions.showWindow); }
-		BOOL created = CreateProcessW(m_automationOptions.targetPath, command.GetBuffer(), NULL, NULL, FALSE, CREATE_SUSPENDED, NULL,
+		std::vector<wchar_t> environment;
+		if (GetPrivateProfileIntW(L"options", L"IsolateSystemProxy", 1, ConfigStorage::Path()) &&
+			!ProxyEnvironment::CopyCurrent(environment)) {
+			m_automationExitCode = AUTOMATION_EXIT_CREATE_PROCESS_FAILED;
+			return FALSE;
+		}
+		BOOL created = CreateProcessW(m_automationOptions.targetPath, command.GetBuffer(), NULL, NULL, FALSE,
+			CREATE_SUSPENDED | (environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT),
+			environment.empty() ? NULL : environment.data(),
 			m_automationOptions.workingDirectory.IsEmpty() ? NULL : static_cast<LPCWSTR>(m_automationOptions.workingDirectory), &startup, &process);
 		command.ReleaseBuffer();
 		if (!created) {

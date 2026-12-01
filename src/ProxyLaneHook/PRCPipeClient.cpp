@@ -26,7 +26,7 @@ BOOL CPRCPipeClient::IsConnected()
 	return m_ConnState != 0;
 }
 
-BOOL CPRCPipeClient::Connect(LPCTSTR lpszServerName)
+BOOL CPRCPipeClient::Connect(LPCTSTR lpszServerName, DWORD waitTimeoutMs)
 {
 	BOOL bResult = FALSE;
 
@@ -53,7 +53,7 @@ BOOL CPRCPipeClient::Connect(LPCTSTR lpszServerName)
 			break;
 
 		if (GetLastError() == ERROR_ACCESS_DENIED ||
-			!WaitNamedPipe(m_szFullPipename, 20000) )
+			!WaitNamedPipe(m_szFullPipename, waitTimeoutMs) )
 		{
 			m_hPipe = INVALID_HANDLE_VALUE;
 			return FALSE;
@@ -107,24 +107,32 @@ BOOL CPRCPipeClient::ReadPipe(LPVOID lpBuf, int size)
 	return TRUE;
 }
 
-
-BOOL CPRCPipeClient::GetPRCStartupInfo(LPPRCINFO lpStartupInfo, bool* quicPolicy, AppLauncherHostInfo* launcher)
+BOOL CPRCPipeClient::GetPRCStartupInfo(LPPRCINFO lpStartupInfo, bool* quicPolicy,
+    AppLauncherHostInfo* launcher, bool* isolateSystemProxy)
 {
     PRCPipeDataHead hdr={};hdr.action=PRCPD_GETSTARTUPINFO;
     // Opt-in extension: old hosts ignore the flag and return the original size;
     // old clients receive the original layout from new hosts.
-    hdr.flag=launcher?4:(quicPolicy?2:0);if(quicPolicy)*quicPolicy=false;
+    const bool needPolicies = quicPolicy || isolateSystemProxy;
+    hdr.flag=launcher?4:(needPolicies?2:0);
+    if(quicPolicy)*quicPolicy=false;
+    if(isolateSystemProxy)*isolateSystemProxy=false;
     if(launcher) ZeroMemory(launcher,sizeof(*launcher));
     if(!WritePipe(&hdr,sizeof(hdr))||!ReadPipe(&hdr,sizeof(hdr)))return FALSE;
     if(hdr.action!=PRCPD_REPLY||hdr.flag!=1 ||
         (hdr.dataSize!=sizeof(*lpStartupInfo)&&
-        (!(quicPolicy||launcher)||hdr.dataSize!=sizeof(*lpStartupInfo)+sizeof(DWORD))&&
+        (!(needPolicies||launcher)||hdr.dataSize!=sizeof(*lpStartupInfo)+sizeof(DWORD))&&
         (!launcher||hdr.dataSize!=sizeof(*lpStartupInfo)+sizeof(DWORD)+sizeof(*launcher))&&
         (!launcher||hdr.dataSize!=sizeof(*lpStartupInfo)+sizeof(DWORD)+AppLauncherHostInfoV1Size))) {
         ::SetLastError(ERROR_INVALID_DATA); return FALSE;
     }
     if(!ReadPipe(lpStartupInfo,sizeof(*lpStartupInfo)))return FALSE;
-    if(hdr.dataSize>sizeof(*lpStartupInfo)) {DWORD flags=0;if(!ReadPipe(&flags,sizeof(flags)))return FALSE;if(quicPolicy)*quicPolicy=(flags&1)!=0;}
+    if(hdr.dataSize>sizeof(*lpStartupInfo)) {
+        DWORD flags=0;
+        if(!ReadPipe(&flags,sizeof(flags)))return FALSE;
+        if(quicPolicy)*quicPolicy=(flags&PRC_STARTUP_BROWSER_QUIC)!=0;
+        if(isolateSystemProxy)*isolateSystemProxy=(flags&PRC_STARTUP_ISOLATE_SYSTEM_PROXY)!=0;
+    }
     if(launcher && hdr.dataSize>sizeof(*lpStartupInfo)+sizeof(DWORD)) {
         const DWORD size = hdr.dataSize-sizeof(*lpStartupInfo)-sizeof(DWORD);
         if(!ReadPipe(launcher,size))return FALSE;
@@ -134,6 +142,74 @@ BOOL CPRCPipeClient::GetPRCStartupInfo(LPPRCINFO lpStartupInfo, bool* quicPolicy
     }
     return TRUE;
 }
+static bool ReadOptionalPayload(LPCTSTR pipeName, BYTE action, void* payload,
+	DWORD payloadSize, DWORD timeoutMs)
+{
+	const DWORD started = GetTickCount();
+	auto remaining = [=]() -> DWORD {
+		const DWORD elapsed = GetTickCount() - started;
+		return elapsed < timeoutMs ? timeoutMs - elapsed : 0;
+	};
+	HANDLE pipe = INVALID_HANDLE_VALUE;
+	while (remaining())
+	{
+		pipe = CreateFile(pipeName, PROXYLANE_PIPE_CLIENT_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE,
+			NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+		if (pipe != INVALID_HANDLE_VALUE) break;
+		if (::GetLastError() != ERROR_PIPE_BUSY || !WaitNamedPipe(pipeName, max(1UL, remaining())))
+			return FALSE;
+	}
+	if (pipe == INVALID_HANDLE_VALUE) return FALSE;
+	HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+	auto exchange = [&](BOOL writing, void* data, DWORD size) {
+		if (!event || !remaining()) return false;
+		OVERLAPPED overlap = {};
+		overlap.hEvent = event;
+		ResetEvent(event);
+		DWORD bytes = 0;
+		BOOL done = writing ? WriteFile(pipe, data, size, &bytes, &overlap)
+			: ReadFile(pipe, data, size, &bytes, &overlap);
+		if (!done && ::GetLastError() == ERROR_IO_PENDING)
+		{
+			if (WaitForSingleObject(event, remaining()) != WAIT_OBJECT_0)
+			{
+				CancelIo(pipe);
+				GetOverlappedResult(pipe, &overlap, &bytes, TRUE);
+				return false;
+			}
+			done = GetOverlappedResult(pipe, &overlap, &bytes, FALSE);
+		}
+		return done && bytes == size;
+	};
+	PRCPipeDataHead header = {};
+	header.action = action;
+	const bool valid = exchange(TRUE, &header, sizeof(header)) &&
+		exchange(FALSE, &header, sizeof(header)) && header.action == PRCPD_REPLY &&
+		header.flag == 1 && header.dataSize == payloadSize &&
+		exchange(FALSE, payload, payloadSize);
+	if (event) CloseHandle(event);
+	CloseHandle(pipe);
+	return valid;
+}
+
+BOOL CPRCPipeClient::PRCGetProxyTimezoneInfo(LPCTSTR pipeName, LPProxyTimezonePayload payload, DWORD timeoutMs)
+{
+	if (!payload) return FALSE;
+	ZeroMemory(payload, sizeof(*payload));
+	ProxyTimezonePayload answer = {};
+	if (!ReadOptionalPayload(pipeName, PRCPD_GET_TIMEZONE_INFO, &answer, sizeof(answer), timeoutMs) ||
+		!IsValidTimezonePayload(answer)) return FALSE;
+	*payload = answer;
+	return TRUE;
+}
+
+DWORD CPRCPipeClient::PRCGetProxyLanguage(LPCTSTR pipeName, DWORD timeoutMs)
+{
+	ProxyLanguagePayload answer = {};
+	return ReadOptionalPayload(pipeName, PRCPD_GET_LANGUAGE_OVERRIDE, &answer, sizeof(answer), timeoutMs) &&
+		IsValidLanguagePayload(answer) ? answer.language : PROXY_LANGUAGE_SYSTEM;
+}
+
 BOOL CPRCPipeClient::PRCReportQuicStatus(const BrowserQuicPolicy::Report& report)
 {
     PRCPipeDataHead hdr={};hdr.action=PRCPD_QUIC_STATUS;hdr.flag=1;hdr.dataSize=sizeof(report);

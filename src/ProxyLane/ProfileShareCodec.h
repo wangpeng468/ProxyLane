@@ -47,6 +47,8 @@ inline const std::set<std::string>& KnownFields()
         auto result = LegacyFields();
         result.insert("doh_url"); result.insert("doh_bootstrap");
         result.insert("block_ping");
+        result.insert("timezone_mode"); result.insert("manual_timezone");
+        result.insert("language_override_mode"); result.insert("manual_language_tag");
         return result;
     }();
     return fields;
@@ -81,7 +83,7 @@ inline void CheckFields(const Json& value, const std::set<std::string>& allowed)
 
 inline const std::set<std::string>& SupportedFeatures()
 {
-    static const std::set<std::string> features = {"dns.doh.v1", "dns.doh.v2", "ssh.private-key.v1", "icmp.block-ping.v1"};
+    static const std::set<std::string> features = {"dns.doh.v1", "dns.doh.v2", "ssh.private-key.v1", "icmp.block-ping.v1", "timezone.follow-proxy.v1", "language.override.v1"};
     return features;
 }
 
@@ -94,6 +96,12 @@ inline std::set<std::string> RequiredFeatures(const Json& value)
         result.insert("dns.doh.v2");
     if (UsesPrivateKey(value)) result.insert("ssh.private-key.v1");
     if (value.contains("block_ping")) result.insert("icmp.block-ping.v1");
+    if ((value.contains("timezone_mode") && value.at("timezone_mode") != 0) ||
+        (value.contains("manual_timezone") && !value.at("manual_timezone").get<std::string>().empty()))
+        result.insert("timezone.follow-proxy.v1");
+    if (value.value("language_override_mode", 0) != 0 ||
+        !value.value("manual_language_tag", std::string()).empty())
+        result.insert("language.override.v1");
     return result;
 }
 
@@ -173,6 +181,21 @@ inline void Validate(const Json& value)
         if (!value.contains(key) || !value.at(key).is_boolean()) throw Error("share.invalid_fields");
     if (!value.contains("dns_mode") || !value["dns_mode"].is_number_integer() || value["dns_mode"] < 0 || value["dns_mode"] > 2)
         throw Error("share.invalid_fields");
+    if (value.contains("timezone_mode") &&
+        (!value.at("timezone_mode").is_number_integer() || value.at("timezone_mode") < 0 || value.at("timezone_mode") > 2))
+        throw Error("share.invalid_fields");
+    if (value.contains("manual_timezone")) String(value, "manual_timezone", 127);
+    if (value.contains("language_override_mode") &&
+        (!value.at("language_override_mode").is_number_integer() ||
+         value.at("language_override_mode") < 0 || value.at("language_override_mode") > 2))
+        throw Error("share.invalid_fields");
+    if (value.contains("manual_language_tag"))
+    {
+        String(value, "manual_language_tag", 5);
+        const auto tag = value.at("manual_language_tag").get<std::string>();
+        if (!tag.empty() && tag != "zh-CN" && tag != "en-US")
+            throw Error("share.invalid_fields");
+    }
     if (value["dns_mode"] == 2 || value.contains("doh_url") || value.contains("doh_bootstrap")) {
         String(value, "doh_url", 1023); String(value, "doh_bootstrap", 511);
     }

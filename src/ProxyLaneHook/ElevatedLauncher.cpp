@@ -1,6 +1,7 @@
 ﻿#include "stdafx.h"
 #include "ElevatedLauncher.h"
 #include "ElevatedLaunchProtocol.h"
+#include "ProxyEnvironment.h"
 #include "ProxyModule.h"
 #include "ProcessArchitecture.h"
 #include "RundllHost.h"
@@ -341,14 +342,24 @@ void CALLBACK ElevatedLaunch(HWND, HINSTANCE, LPSTR commandLine, int)
 	STARTUPINFOW startupInfo = { 0 };
 	startupInfo.cb = sizeof(startupInfo);
 	PROCESS_INFORMATION processInfo = { 0 };
+	bool isolateSystemProxy = false;
+	{
+		CPRCPipeClient pipe;
+		PRCINFO info = {};
+		if (pipe.Connect(CA2W(&pipeName[0])))
+			pipe.GetPRCStartupInfo(&info, NULL, NULL, &isolateSystemProxy);
+	}
+	std::vector<wchar_t> environment;
+	if (isolateSystemProxy && !ProxyEnvironment::CopyCurrent(environment))
+		ExitProcess(PROXYLANE_ELEVATED_CREATE_FAILED);
 	if (!CreateProcessW(
 		&targetPath[0],
 		&targetCommandLine[0],
 		NULL,
 		NULL,
 		FALSE,
-		CREATE_SUSPENDED,
-		NULL,
+		CREATE_SUSPENDED | (environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT),
+		environment.empty() ? NULL : environment.data(),
 		workingDirectory[0] ? &workingDirectory[0] : NULL,
 		&startupInfo,
 		&processInfo))

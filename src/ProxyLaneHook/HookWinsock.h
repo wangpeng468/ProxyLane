@@ -9,6 +9,7 @@
 #include "DohPolicy.h"
 #include "HookDispatch.h"
 #include "DetourHooks.h"
+#include "SystemProxyApiHooks.h"
 #include "UdpBlockLogLimiter.h"
 
 using namespace std;
@@ -51,6 +52,11 @@ typedef enum
 	HOOKAPI_LoadLibraryExW,
 	HOOKAPI_send,
 	HOOKAPI_WSASend,
+	HOOKAPI_GetTimeZoneInformation,
+	HOOKAPI_GetDynamicTimeZoneInformation,
+	HOOKAPI_GetLocalTime,
+	HOOKAPI_SystemTimeToTzSpecificLocalTime,
+	HOOKAPI_TzSpecificLocalTimeToSystemTime,
 	HOOKAPI_COUNT
 }eHOOKFUN; 
 
@@ -65,6 +71,22 @@ enum HookDecision
 class CGlobalProxy;
 
 class CAsyncSocketExLayer;
+
+// Windows 7.1A does not declare the Vista+ dynamic timezone type. Keep the
+// exported layout local so the XP-targeted DLL can resolve it dynamically.
+struct ProxyDynamicTimeZoneInformation
+{
+	LONG Bias;
+	WCHAR StandardName[32];
+	SYSTEMTIME StandardDate;
+	LONG StandardBias;
+	WCHAR DaylightName[32];
+	SYSTEMTIME DaylightDate;
+	LONG DaylightBias;
+	WCHAR TimeZoneKeyName[128];
+	BOOLEAN DynamicDaylightTimeDisabled;
+};
+typedef ProxyDynamicTimeZoneInformation* LPProxyDynamicTimeZoneInformation;
 
 // GetHostent is inline below and must bypass our DNS hook as well.
 hostent* WSAAPI Bypass_gethostbyname(const char* name);
@@ -658,6 +680,8 @@ public:
 	CString GetLastError();
 
 	BOOL IsHookEnabled();
+	BOOL IsTimezoneAvailable() const { return m_timezoneAvailable; }
+	const ProxyTimezonePayload& GetTimezonePayload() const { return m_timezonePayload; }
 	BOOL EnableHook();
 	BOOL DisableHook();
 
@@ -679,6 +703,16 @@ public:
 	BOOL SetHookFailure(DWORD error, const char* stage, const char* module, const char* api);
 	BOOL ReportHookFailure(CPRCPipeClient* client);
 	BOOL HookAPI(eHOOKMODUDLE ehm, eHOOKFUN ehf, char *exportfunc, LPVOID myfuncaddr, PVOID* original);
+	BOOL PrepareTimezoneHooks();
+	BOOL ApplyTimezoneHooks(BOOL attach);
+	void PrepareRegistryHooks();
+	BOOL ApplyRegistryHooks(BOOL attach);
+	void RefreshSystemProxyApiHooks() { if (m_isolateSystemProxy) m_systemProxyApis.ModuleLoaded(); }
+	BOOL TrackTimezoneRegistryHandle(HKEY handle, HKEY parent, LPCWSTR subKey);
+	bool IsSystemProxyIsolationEnabled() const { return m_isolateSystemProxy; }
+	void UntrackTimezoneRegistryHandle(HKEY handle);
+	BOOL LookupTimezoneRegistryHandle(HKEY handle, DWORD* kind, WCHAR* path, DWORD pathCount);
+	void ClearTimezoneRegistryHandles();
 
 	BOOL IsHostNameReserved(const char *name);
 
@@ -793,8 +827,32 @@ public:
 		LPCWSTR currentDirectory, LPSTARTUPINFOW startup,
 		LPPROCESS_INFORMATION process);
 
+	DWORD WINAPI inhook_GetTimeZoneInformation(LPTIME_ZONE_INFORMATION info);
+	DWORD WINAPI inhook_GetDynamicTimeZoneInformation(LPProxyDynamicTimeZoneInformation info);
+	VOID WINAPI inhook_GetLocalTime(LPSYSTEMTIME localTime);
+	BOOL WINAPI inhook_SystemTimeToTzSpecificLocalTime(
+		const TIME_ZONE_INFORMATION* zone, const SYSTEMTIME* utc, LPSYSTEMTIME localTime);
+	BOOL WINAPI inhook_TzSpecificLocalTimeToSystemTime(
+		const TIME_ZONE_INFORMATION* zone, const SYSTEMTIME* localTime, LPSYSTEMTIME utc);
+
 private:
 	ProxySettingsInfo m_psi;
+	ProxyTimezonePayload m_timezonePayload;
+	BOOL m_timezoneAvailable;
+	DetourHookBinding m_timezoneBindings[11];
+	size_t m_timezoneBindingCount;
+	BOOL m_timezoneHooksInstalled;
+	DetourHookBinding m_timezoneRegistryBindings[11];
+	size_t m_timezoneRegistryBindingCount;
+	BOOL m_timezoneRegistryHooksInstalled;
+	struct TimezoneRegistryEntry
+	{
+		HKEY handle;
+		DWORD kind;
+		WCHAR path[512];
+	};
+	TimezoneRegistryEntry m_timezoneRegistry[128];
+	CRITICAL_SECTION m_timezoneRegistryLock;
 	DWORD m_ProcessCreationTls;
 	// True means the helper creation was attempted; created and GetLastError
 	// are its API result. False means continue with the original process path.
@@ -828,6 +886,8 @@ private:
 	CHAR m_LocalDnsHostName[256];
 	WCHAR m_ChildGuardName[64];
 	BOOL m_ChildGuardInstalled;
+	bool m_isolateSystemProxy = false;
+	SystemProxyApiHooks m_systemProxyApis;
 	CPRCPipeClient m_RequestPipe;
 	CRITICAL_SECTION m_RequestPipeLock;
 	BOOL EnsureRequestPipe();

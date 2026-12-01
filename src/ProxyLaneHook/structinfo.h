@@ -411,6 +411,51 @@ typedef struct _tagPRCPDHead
 	DWORD dataSize;
 }PRCPipeDataHead, *LPPRCPipeDataHead;
 
+// Optional per-process timezone snapshot. Keep this fixed-width so x86 and
+// x64 hook/PRC builds use the same wire layout.
+#define PROXY_TIMEZONE_PAYLOAD_VERSION 1
+#pragma pack(push, 1)
+typedef struct _tagProxyTimezonePayload
+{
+	DWORD version;
+	DWORD size;
+	DWORD enabled;
+	LONG bias;
+	LONG standardBias;
+	LONG daylightBias;
+	SYSTEMTIME standardDate;
+	SYSTEMTIME daylightDate;
+	WCHAR standardName[32];
+	WCHAR daylightName[32];
+	WCHAR timeZoneKeyName[128];
+	BYTE dynamicDaylightTimeDisabled;
+} ProxyTimezonePayload, *LPProxyTimezonePayload;
+#pragma pack(pop)
+
+static_assert(sizeof(ProxyTimezonePayload) == 441, "ProxyTimezonePayload ABI changed");
+static_assert(offsetof(ProxyTimezonePayload, timeZoneKeyName) == 184,
+	"ProxyTimezonePayload field offset changed");
+
+inline bool IsValidTimezonePayload(const ProxyTimezonePayload& zone)
+{
+	auto validDate = [](const SYSTEMTIME& t) {
+		return !t.wMonth || (t.wMonth <= 12 && t.wDayOfWeek < 7 &&
+			t.wDay > 0 && t.wDay <= (t.wYear ? 31 : 5) && t.wHour < 24 &&
+			t.wMinute < 60 && t.wSecond < 60 && t.wMilliseconds < 1000);
+	};
+	auto validBias = [](LONG minutes) { return minutes >= -1440 && minutes <= 1440; };
+	if (zone.version != PROXY_TIMEZONE_PAYLOAD_VERSION || zone.size != sizeof(zone) || zone.enabled > 1)
+		return false;
+	return !zone.enabled || (zone.timeZoneKeyName[0] &&
+		wmemchr(zone.timeZoneKeyName, L'\0', _countof(zone.timeZoneKeyName)) &&
+		wmemchr(zone.standardName, L'\0', _countof(zone.standardName)) &&
+		wmemchr(zone.daylightName, L'\0', _countof(zone.daylightName)) &&
+		validBias(zone.bias) && validBias(zone.standardBias) && validBias(zone.daylightBias) &&
+		validBias(zone.bias + zone.standardBias) && validBias(zone.bias + zone.daylightBias) &&
+		zone.dynamicDaylightTimeDisabled <= 1 && validDate(zone.standardDate) &&
+		validDate(zone.daylightDate) && (!zone.standardDate.wMonth == !zone.daylightDate.wMonth));
+}
+
 typedef struct _tagHookWSockResult
 {
 	DWORD dwProcessId;
@@ -444,6 +489,8 @@ typedef struct _tagHookLogtext
 //action
 #define PRCPD_REPLY 0
 #define PRCPD_GETSTARTUPINFO 1
+#define PRC_STARTUP_BROWSER_QUIC 0x01u
+#define PRC_STARTUP_ISOLATE_SYSTEM_PROXY 0x02u
 #define PRCPD_REGISTERCLIENT 2
 #define PRCPD_CANPROXYME 3
 #define PRCPD_UNREGISTER_CLIENT 4
@@ -462,6 +509,31 @@ typedef struct _tagHookLogtext
 #define PRCPD_QUIC_STATUS 17
 #define PRCPD_BLOCKED_UDP 18
 #define PRCPD_LAUNCH_PACKAGED_APP 19
+#define PRCPD_GET_TIMEZONE_INFO 20
+#define PRCPD_GET_LANGUAGE_OVERRIDE 21
+
+enum : DWORD
+{
+	PROXY_LANGUAGE_SYSTEM = 0,
+	PROXY_LANGUAGE_CHINESE = 1,
+	PROXY_LANGUAGE_ENGLISH = 2
+};
+
+struct ProxyLanguagePayload
+{
+	DWORD version;
+	DWORD size;
+	DWORD language;
+};
+
+constexpr DWORD PROXY_LANGUAGE_PAYLOAD_VERSION = 1;
+static_assert(sizeof(ProxyLanguagePayload) == 12, "ProxyLanguagePayload wire size");
+
+inline bool IsValidLanguagePayload(const ProxyLanguagePayload& payload)
+{
+	return payload.version == PROXY_LANGUAGE_PAYLOAD_VERSION &&
+		payload.size == sizeof(payload) && payload.language <= PROXY_LANGUAGE_ENGLISH;
+}
 
 #pragma pack(pop)
 

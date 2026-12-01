@@ -120,6 +120,7 @@ public:
 	// Successfully forwarded application payload, excluding direct routes and
 	// proxy/TLS framing. Appended to preserve existing virtual method slots.
 	virtual void GetTrafficTotals(ULONGLONG& upload, ULONGLONG& download) = 0;
+	virtual void SetLanguageLaunch(DWORD processId, ULONGLONG createTime) = 0;
 };
 
 template<typename T>
@@ -191,6 +192,15 @@ public:
 		UNREFERENCED_PARAMETER(nCapacity);
 		return 0;
 	}
+	// Optional append-only capability. Older settings providers keep returning
+	// FALSE, which leaves timezone virtualization disabled.
+	virtual BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload)
+	{
+		UNREFERENCED_PARAMETER(payload);
+		return FALSE;
+	}
+	virtual BOOL IsSystemProxyIsolationEnabled() { return FALSE; }
+	virtual DWORD GetProxyLanguage() { return PROXY_LANGUAGE_SYSTEM; }
 };
 
 
@@ -380,6 +390,8 @@ public:
 //
 ///////////////////////////////////////
 
+BOOL WINAPI QueryTimezoneHttps(const ProxyInfo* route, int count, DWORD source,
+    DWORD timeout, char* body, DWORD capacity, DWORD* length);
 IGlobalProxy* WINAPI GetGlobalProxyInstance();
 BOOL WINAPI ReleaseGlobalProxyInstance();
 // Internal child-guard state generated when the DLL first creates the global

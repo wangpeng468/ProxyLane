@@ -6,6 +6,8 @@
 #include "SshProfile.h"
 #include "ProxyLane.h"
 #include "Page1.h"
+#include "ProxyLaneDlg.h"
+#include "TunConflictPolicy.h"
 #include "../ProxyLaneHook/DohPolicy.h"
 #include "ProxyTestResultDialog.h"
 #include "ProxyTestError.h"
@@ -21,6 +23,11 @@
 #include "Localization.h"
 #include "..\ProxyLaneHook\DnsRedirectPolicy.h"
 #include "..\ProxyLaneHook\ProxyTransportPolicy.h"
+#include "vmess\CoreCrypto.h"
+#include "vmess\VmessLogDialog.h"
+#include "vmess\VmessUiHelpers.h"
+#include "ProxyBadgeGeometry.h"
+#include "ProxyOptionPreset.h"
 #include <vector>
 #include <shlwapi.h>
 #pragma comment(lib, "shlwapi.lib")
@@ -83,6 +90,7 @@ IMPLEMENT_DYNAMIC(CPage1, CModernDialog)
 CPage1::CPage1(CWnd* pParent /*=NULL*/)
 	: CModernDialog(CPage1::IDD, pParent)
 	, m_runtimeSettingsValid(FALSE)
+	, m_timezoneMode(TIMEZONE_MODE_OFF)
 	, m_runtimeDirty(FALSE)
 	, m_profileDirty(FALSE)
 	, m_loadingProfile(TRUE)
@@ -103,6 +111,7 @@ CPage1::CPage1(CWnd* pParent /*=NULL*/)
 	m_testUdpError = 0;
 	m_ProxyInfo.reserved = 0;
 	memset(&m_runtimeSettings, 0, sizeof(m_runtimeSettings));
+	memset(&m_runtimeTimezone, 0, sizeof(m_runtimeTimezone));
 }
 
 CPage1::~CPage1()
@@ -159,6 +168,7 @@ void CPage1::DoDataExchange(CDataExchange* pDX)
 	DDX_Control(pDX, IDC_STATIC_TestProxy, m_staticTestProxy);
 	DDX_Control(pDX, IDC_COMBO_CFGS, m_cfgls);
 	DDX_Control(pDX, IDC_BUTTON_SAVE_PROFILE, m_btnSaveProfile);
+	DDX_Control(pDX, IDC_BUTTON_SAVE_PROFILE_ONLY, m_btnSaveProfileOnly);
 	DDX_Control(pDX, IDC_BUTTON_PROFILE_MENU, m_btnProfileMenu);
 	DDX_Control(pDX, IDC_STATIC_PROXY_GROUP, m_cardProxy);
 	DDX_Control(pDX, IDC_STATIC_GROUP_OTHER, m_cardOptions);
@@ -181,10 +191,12 @@ BEGIN_MESSAGE_MAP(CPage1, CModernDialog)
 	ON_WM_DESTROY()
 	ON_BN_CLICKED(IDC_TestProxy, &CPage1::OnBnClickedTestproxy)
 	ON_BN_CLICKED(IDC_BUTTON_SAVE_PROFILE, &CPage1::OnCfgoptSave)
+	ON_BN_CLICKED(IDC_BUTTON_SAVE_PROFILE_ONLY, &CPage1::OnCfgoptSaveOnly)
 	ON_BN_CLICKED(IDC_BUTTON_PROFILE_MENU, &CPage1::OnProfileMenu)
 	ON_COMMAND(IDC_BUTTON_IMPORT_CONFIG, &CPage1::OnImportAllConfig)
 	ON_COMMAND(IDC_BUTTON_COPY_PROFILE, &CPage1::OnCopyProfile)
 	ON_COMMAND(IDC_BUTTON_PASTE_PROFILE, &CPage1::OnPasteProfile)
+	ON_COMMAND(RenameCustomGroupId, &CPage1::OnRenameCustomGroup)
 	ON_EN_CHANGE(IDC_EDIT_ADDR, &CPage1::OnEnChangeEditAddr)
 	ON_EN_CHANGE(IDC_EDIT_PORT, &CPage1::OnProfileFieldChanged)
 	ON_EN_CHANGE(IDC_EDIT_USER, &CPage1::OnProfileFieldChanged)
@@ -192,6 +204,24 @@ BEGIN_MESSAGE_MAP(CPage1, CModernDialog)
 	ON_EN_CHANGE(IDC_EDIT_TRANSPORT_PSK, &CPage1::OnProfileFieldChanged)
     ON_CBN_SELCHANGE(CSshAuthControls::AuthId, &CPage1::OnSshAuthChanged)
     ON_BN_CLICKED(CSshAuthControls::ImportId, &CPage1::OnImportSshKey)
+	ON_BN_CLICKED(CVmessControls::ImportUriId, &CPage1::OnVmessImportUri)
+	ON_BN_CLICKED(CVmessControls::ViewLogId, &CPage1::OnVmessViewLog)
+	ON_BN_CLICKED(CVmessControls::StopCoreId, &CPage1::OnVmessStopCore)
+	ON_EN_CHANGE(CVmessControls::UuidEditId, &CPage1::OnVmessFieldChanged)
+	ON_CBN_SELCHANGE(CVmessControls::SecurityComboId, &CPage1::OnVmessFieldChanged)
+	ON_CBN_SELCHANGE(CVmessControls::NetworkComboId, &CPage1::OnVmessLayoutChanged)
+	ON_BN_CLICKED(CVmessControls::TlsCheckId, &CPage1::OnVmessLayoutChanged)
+	ON_BN_CLICKED(CVmessControls::DisableQuicCheckId, &CPage1::OnVmessFieldChanged)
+	ON_EN_CHANGE(CVmessControls::HostEditId, &CPage1::OnVmessFieldChanged)
+	ON_EN_CHANGE(CVmessControls::PathEditId, &CPage1::OnVmessFieldChanged)
+	ON_EN_CHANGE(CVmessControls::SniEditId, &CPage1::OnVmessFieldChanged)
+	ON_EN_CHANGE(CVmessControls::AlpnEditId, &CPage1::OnVmessFieldChanged)
+	ON_CBN_SELCHANGE(CVmessControls::FpComboId, &CPage1::OnVmessFieldChanged)
+	ON_CBN_EDITCHANGE(CVmessControls::FpComboId, &CPage1::OnVmessFieldChanged)
+	ON_BN_CLICKED(CSubscriptionControls::RefreshBtnId, &CPage1::OnSubRefreshClicked)
+	ON_CBN_SELCHANGE(CSubscriptionControls::NodeComboId, &CPage1::OnSubNodeChanged)
+	ON_EN_CHANGE(CSubscriptionControls::UrlEditId, &CPage1::OnSubUrlChanged)
+	ON_MESSAGE(VmessCoreStateMessage, &CPage1::OnVmessCoreStateChanged)
 	ON_EN_CHANGE(IDC_EDIT_CHILDFILTER, &CPage1::OnProfileFieldChanged)
 	ON_EN_CHANGE(IDC_EDIT_TARGETFILTER, &CPage1::OnProfileFieldChanged)
 	ON_CBN_SELCHANGE(IDC_CB_PROXYTYPE, &CPage1::OnProtocolChanged)
@@ -202,6 +232,8 @@ BEGIN_MESSAGE_MAP(CPage1, CModernDialog)
 	ON_BN_CLICKED(IDC_CHECK_BLOCKUDP, &CPage1::OnProfileFieldChanged)
 	ON_BN_CLICKED(IDC_CHECK_BLOCK_IPV6, &CPage1::OnProfileFieldChanged)
 	ON_BN_CLICKED(IDC_CHECK_BLOCK_PING, &CPage1::OnProfileFieldChanged)
+	ON_BN_CLICKED(0x2472, &CPage1::OnTimezoneClicked)
+	ON_BN_CLICKED(0x2478, &CPage1::OnLanguageClicked)
 	ON_BN_CLICKED(IDC_RADIO_DNSLOCAL, &CPage1::OnDnsSettingsChanged)
 	ON_BN_CLICKED(IDC_RADIO_DNSREMOTE, &CPage1::OnDnsSettingsChanged)
     ON_BN_CLICKED(IDC_RADIO_DNSDOH, &CPage1::OnDnsSettingsChanged)
@@ -221,9 +253,12 @@ BEGIN_MESSAGE_MAP(CPage1, CModernDialog)
 	ON_BN_CLICKED(IDC_RADIO_TAB_BASIC, &CPage1::OnBnClickedTabBasic)
 	ON_BN_CLICKED(IDC_RADIO_TAB_CHILD, &CPage1::OnBnClickedTabChild)
 	ON_BN_CLICKED(IDC_RADIO_TAB_TARGET, &CPage1::OnBnClickedTabTarget)
+	ON_BN_CLICKED(0x2471, &CPage1::OnApplyRecommendedOptions)
 	ON_MESSAGE(WM_RECENT_APPLICATIONS_CHANGED, &CPage1::OnRecentApplicationsChanged)
 	ON_MESSAGE(ProxyTestCompletedMessage, &CPage1::OnProxyTestCompleted)
 	ON_WM_TIMER()
+	ON_MESSAGE(TunConflict::RouteChanged, &CPage1::OnTunRouteChanged)
+	ON_MESSAGE(WM_APP + 318, &CPage1::OnTunRecovered)
 END_MESSAGE_MAP()
 
 BOOL CPage1::PreTranslateMessage(MSG* message)
@@ -285,11 +320,14 @@ BOOL CPage1::OnInitDialog()
 	m_staticTestProxy.SetInlineStyle(TRUE);
 	m_btnTest.SetVisualStyle(CModernButton::STYLE_SECONDARY);
 	m_btnSaveProfile.SetVisualStyle(CModernButton::STYLE_SECONDARY);
+	m_btnSaveProfileOnly.SetVisualStyle(CModernButton::STYLE_SECONDARY);
 	m_btnProfileMenu.SetVisualStyle(CModernButton::STYLE_SECONDARY);
 	UpdateProxyStateUi();
 
 	m_cbProxyType.AddString(_T("NOPROXY"));
 	m_cbProxyType.AddString(_T("SOCKS5"));
+	m_cbProxyType.AddString(_T("VMESS"));
+	m_cbProxyType.AddString(Localization::Get(L"profile.tag_subscription"));
 	m_cbProxyType.AddString(L"SSH");
 	m_cbProxyType.AddString(_T("HTTP"));
 	m_cbTransport.AddString(Localization::Get(_T("transport.plain")));
@@ -297,6 +335,49 @@ BOOL CPage1::OnInitDialog()
 	m_cbTransport.SetCurSel(PROXY_TRANSPORT_PLAIN);
     m_sshAuth.Create(this, &m_uiFont);
     m_sshAuth.OrderAfter(&m_edit_Port);
+	m_vmessControls.Create(this, &m_uiFont);
+	m_vmessControls.OrderAfter(&m_edit_Port);
+	m_subscriptionControls.Create(this, &m_uiFont);
+	m_subscriptionControls.OrderAfter(&m_cbProxyType);
+	m_staticWebRtcHint.Create(Localization::Get(L"page1.webrtc_hint"),
+		WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, CRect(), this, 0x2470);
+	m_staticWebRtcHint.SetFont(&m_uiFont);
+	m_staticWebRtcHint.SetWindowPos(&m_editDohBootstrap, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	m_btnRecommendOptions.Create(Localization::Get(L"page1.apply_recommended"),
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, CRect(), this, 0x2471);
+	m_btnRecommendOptions.SetFont(&m_uiFont);
+	m_btnRecommendOptions.SetVisualStyle(CModernButton::STYLE_SECONDARY);
+	m_btnRecommendOptions.SetBackdropColor(UiTheme::Surface());
+	m_btnRecommendOptions.SetWindowPos(&m_staticWebRtcHint, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	m_btnTimezone.Create(Localization::Get(L"page1.timezone_follow"),
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, CRect(), this, 0x2472);
+	m_btnTimezone.SetFont(&m_uiFont);
+	m_btnLanguage.Create(Localization::Get(L"process_language.enable"),
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, CRect(), this, 0x2478);
+	m_btnLanguage.SetFont(&m_uiFont);
+	if (m_blockPingTip.GetSafeHwnd())
+	{
+		m_timezoneHint = Localization::Get(L"timezone.new_process_hint");
+		m_blockPingTip.AddTool(&m_btnTimezone, m_timezoneHint);
+	}
+	m_btnTimezone.SetWindowPos(&m_staticWebRtcHint, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	{
+		Vmess::CoreManagerOptions opts;
+		opts.coreExePath = Vmess::ResolveDefaultCorePath();
+		const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+		if (!cfgDir.IsEmpty())
+		{
+			opts.sessionStorePath = std::wstring(static_cast<LPCWSTR>(cfgDir)) + L"\\vmess-session.json";
+			opts.runtimeDir = std::wstring(static_cast<LPCWSTR>(cfgDir)) + L"\\core-runtime";
+		}
+		m_vmessCore.reset(new Vmess::CoreManager(opts));
+		HWND hwnd = m_hWnd;
+		m_vmessCore->SetStateCallback([hwnd](const Vmess::CoreStatusSnapshot&) {
+			if (hwnd && ::IsWindow(hwnd))
+				::PostMessage(hwnd, VmessCoreStateMessage, 0, 0);
+		});
+		m_vmessControls.SetCoreStatus(m_vmessCore->GetSnapshot());
+	}
 	UpdateTransportEnable();
 
 	g_ini.SetIniFileName(_T(""));
@@ -378,8 +459,27 @@ void CPage1::PreloadRecentApplications()
 
 void CPage1::OnTimer(UINT_PTR timer)
 {
+	if (timer == TunConflict::DebounceTimer)
+	{
+		KillTimer(timer);
+		CheckRunningTun();
+		return;
+	}
 	if (timer == 0x311) { KillTimer(0x311); PreloadRecentApplications(); }
 	if (timer == 0x312) { UpdateChainProgress(); return; }
+	if (timer == 0x313)
+	{
+		if (auto result = m_subRefreshQuery.Take())
+		{
+			KillTimer(0x313);
+			HandleSubscriptionRefreshComplete(result->value);
+		}
+		else if (!m_subRefreshQuery.HasPendingResult())
+		{
+			KillTimer(0x313);
+		}
+		return;
+	}
 	CModernDialog::OnTimer(timer);
 }
 
@@ -400,6 +500,8 @@ void CPage1::LayoutSettingsPage()
 		return;
 	m_inLayout = TRUE;
     m_sshAuth.Show(false);
+	m_vmessControls.HideAll();
+	m_subscriptionControls.HideAll();
 	// WM_SETREDRAW TRUE also sets WS_VISIBLE, so only use it on a page that is shown.
 	const BOOL freezeRedraw = IsWindowVisible();
 	if (freezeRedraw) SetRedraw(FALSE);
@@ -453,11 +555,15 @@ void CPage1::LayoutSettingsPage()
 		const int labelW = textWidth(IDC_STATIC_CONFIG_LABEL) + S(6);
 		const int menuX = x0 + contentW - menuW;
 		const int saveX = menuX - gap - saveW;
+		const bool showSaveOnly = (m_btnSaveProfileOnly.GetStyle() & WS_VISIBLE) != 0;
+		const int saveOnlyW = max(S(68), textWidth(IDC_BUTTON_SAVE_PROFILE_ONLY) + S(24));
+		const int saveOnlyX = saveX - gap - saveOnlyW;
+		const int buttonX = showSaveOnly ? saveOnlyX : saveX;
 		const int inlineLeft = x0 + S(228);
 		// Decide on the width without the scroll bar, otherwise showing the bar
 		// can push this row down, which in turn keeps the bar visible.
 		const int barWidth = (GetStyle() & WS_VSCROLL) ? ::GetSystemMetrics(SM_CXVSCROLL) : 0;
-		const BOOL inlineProfile = saveX + barWidth - gap - (inlineLeft + labelW + S(8)) >= S(120);
+		const BOOL inlineProfile = buttonX + barWidth - gap - (inlineLeft + labelW + S(8)) >= S(120);
 		const int rowY = inlineProfile ? S(10) : y;
 		if (CWnd* title = GetDlgItem(IDC_STATIC_PAGE_TITLE))
 		{
@@ -477,9 +583,11 @@ void CPage1::LayoutSettingsPage()
 		const int left = inlineProfile ? inlineLeft : x0 + S(2);
 		place(IDC_STATIC_CONFIG_LABEL, left, rowY + (fieldH - labelH) / 2, labelW, labelH);
 		const int comboX = left + labelW + S(8);
-		place(IDC_COMBO_CFGS, comboX, rowY, saveX - gap - comboX, S(260));
+		place(IDC_COMBO_CFGS, comboX, rowY, buttonX - gap - comboX, S(260));
 		// Rows carry a detail line; give the list room for addresses.
-		m_cfgls.SetDroppedWidth(max(saveX - gap - comboX, S(360)));
+		m_cfgls.SetDroppedWidth(max(buttonX - gap - comboX, S(360)));
+		if (showSaveOnly)
+			place(IDC_BUTTON_SAVE_PROFILE_ONLY, saveOnlyX, rowY, saveOnlyW, fieldH);
 		place(IDC_BUTTON_SAVE_PROFILE, saveX, rowY, saveW, fieldH);
 		place(IDC_BUTTON_PROFILE_MENU, menuX, rowY, menuW, fieldH);
 		y = inlineProfile ? S(62) : y + fieldH + S(12);
@@ -531,7 +639,7 @@ void CPage1::LayoutSettingsPage()
             place(0x2405, innerX, row, innerW, listH);
             row += listH + S(4);
 		}
-		const int typeW = S(92), portW = S(64), endpointGap = S(8);
+		const int typeW = S(104), portW = S(64), endpointGap = S(8);
 		const int advancedW = textWidth(0x2402) + S(16);
 		const int minHostW = max(S(112), textWidth(IDC_STATIC_HOST_LABEL) + S(8));
 		const bool inlineAdvanced = innerW >= typeW + minHostW + portW + advancedW + endpointGap * 3;
@@ -542,8 +650,27 @@ void CPage1::LayoutSettingsPage()
 			: innerW - typeW - endpointGap);
 		if (!m_chainMode)
 		{
+		const bool vmessSelected = IsVmessSelected() != FALSE;
+		const bool subSelected = IsSubscriptionSelected() != FALSE;
 		place(IDC_STATIC_TYPE_LABEL, innerX, row, typeW, labelH);
 		place(IDC_CB_PROXYTYPE, innerX, row + labelH + S(2), typeW, S(260));
+		if (subSelected)
+		{
+			const UINT hideServerIds[] = { IDC_STATIC_HOST_LABEL, IDC_EDIT_ADDR, IDC_STATIC_PORT_LABEL, IDC_EDIT_PORT, 0x2402 };
+			for (int i = 0; i < _countof(hideServerIds); ++i)
+				if (CWnd* control = GetDlgItem(hideServerIds[i]))
+					control->ShowWindow(SW_HIDE);
+			const UINT advancedIds[] = { IDC_STATIC_USER_LABEL, IDC_EDIT_USER, IDC_STATIC_PASSWORD_LABEL, IDC_EDIT_PASS,
+				IDC_STATIC_TRANSPORT_LABEL, IDC_COMBO_TRANSPORT, IDC_STATIC_PSK_LABEL, IDC_EDIT_TRANSPORT_PSK };
+			for (int i = 0; i < _countof(advancedIds); ++i)
+				if (CWnd* control = GetDlgItem(advancedIds[i]))
+					control->ShowWindow(SW_HIDE);
+			row += rowStep;
+			row = m_subscriptionControls.Layout(innerX, row, m_scrollY, innerW, gapX, labelH, fieldH);
+			row = m_vmessControls.Layout(false, true, innerX, row, m_scrollY, innerW, gapX, labelH, fieldH);
+		}
+		else
+		{
 		place(IDC_STATIC_HOST_LABEL, innerX + typeW + endpointGap, row, hostW, labelH);
 		place(IDC_EDIT_ADDR, innerX + typeW + endpointGap, row + labelH + S(2), hostW, fieldH);
 		// Keep the optional-section toggle beside the port, including at narrow
@@ -556,12 +683,18 @@ void CPage1::LayoutSettingsPage()
 
 		// Combined optional section follows lijing6006/ProxyLane PR #3.
 		row += rowStep;
+		if (CWnd* advBtn = GetDlgItem(0x2402))
+			advBtn->ShowWindow(vmessSelected ? SW_HIDE : SW_SHOW);
 		const UINT advancedIds[] = { IDC_STATIC_USER_LABEL, IDC_EDIT_USER, IDC_STATIC_PASSWORD_LABEL, IDC_EDIT_PASS,
 			IDC_STATIC_TRANSPORT_LABEL, IDC_COMBO_TRANSPORT, IDC_STATIC_PSK_LABEL, IDC_EDIT_TRANSPORT_PSK };
 		for (int i = 0; i < _countof(advancedIds); ++i)
 			if (CWnd* control = GetDlgItem(advancedIds[i]))
-				control->ShowWindow(m_advancedOpen && !m_chainMode ? SW_SHOW : SW_HIDE);
-		if (m_advancedOpen && !m_chainMode)
+				control->ShowWindow(!vmessSelected && m_advancedOpen && !m_chainMode ? SW_SHOW : SW_HIDE);
+		if (vmessSelected)
+		{
+			row = m_vmessControls.Layout(true, false, innerX, row, m_scrollY, innerW, gapX, labelH, fieldH);
+		}
+		else if (m_advancedOpen && !m_chainMode)
 		{
 			CString authProtocol; m_cbProxyType.GetWindowText(authProtocol);
             if (authProtocol == L"SSH") {
@@ -590,6 +723,11 @@ void CPage1::LayoutSettingsPage()
             place(IDC_STATIC_PSK_LABEL, innerX + pskOffset, row, pskW, labelH);
             place(IDC_EDIT_TRANSPORT_PSK, innerX + pskOffset, row + labelH + S(2), pskW, fieldH);
 			row += rowStep;
+		}
+		if (!vmessSelected && m_vmessControls.IsCoreActive())
+		{
+			row = m_vmessControls.Layout(false, false, innerX, row, m_scrollY, innerW, gapX, labelH, fieldH);
+		}
 		}
 		}
 
@@ -652,7 +790,7 @@ void CPage1::LayoutSettingsPage()
             row += rowH;
         };
         flow({IDC_CHECK_HOOKTCP, IDC_CHECK_HOOK_UDP, IDC_CHECK_HOOKCHILDPROCESS}, 44, innerX);
-        flow({IDC_CHECK_BLOCKUDP, IDC_CHECK_BLOCK_IPV6, IDC_CHECK_BLOCK_PING}, 44, innerX);
+        flow({IDC_CHECK_BLOCKUDP, IDC_CHECK_BLOCK_IPV6, IDC_CHECK_BLOCK_PING, 0x2472, 0x2478}, 44, innerX);
         const int dnsLabelW = textWidth(IDC_STATIC_DNS_LABEL) + S(12);
         place(IDC_STATIC_DNS_LABEL, innerX, row + S(4), dnsLabelW, labelH);
         const int dnsOptionsW = textWidth(IDC_RADIO_DNSLOCAL) + textWidth(IDC_RADIO_DNSREMOTE)
@@ -683,7 +821,29 @@ void CPage1::LayoutSettingsPage()
             place(IDC_EDIT_DOH_URL, fieldsX, row, urlW, fieldH);
             place(IDC_EDIT_DOH_BOOTSTRAP, fieldsX + urlW + gapX, row, fieldsW - urlW, fieldH);
         }
-        const int height = m_activeTab == 0 ? row + max(fieldH, checkH) + S(16) - top
+        int basicBottom = row + max(fieldH, checkH);
+        {
+            const int hintTop = basicBottom + S(10);
+            int hintH = S(48);
+            if (m_staticWebRtcHint.GetSafeHwnd())
+            {
+                CString hintText;
+                m_staticWebRtcHint.GetWindowText(hintText);
+                CClientDC dc(&m_staticWebRtcHint);
+                CFont* oldFont = dc.SelectObject(&m_uiFont);
+                CRect bounds(0, 0, max(1, innerW), 0);
+                dc.DrawText(hintText, bounds, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+                dc.SelectObject(oldFont);
+                hintH = max(S(36), bounds.Height() + S(4));
+            }
+            place(0x2470, innerX, hintTop, innerW, hintH);
+            const int recBtnTop = hintTop + hintH + S(8);
+            const int recBtnH = S(30);
+            const int recBtnW = min(innerW, max(S(150), textWidth(0x2471) + S(24)));
+            place(0x2471, innerX, recBtnTop, recBtnW, recBtnH);
+            basicBottom = recBtnTop + recBtnH;
+        }
+        const int height = m_activeTab == 0 ? basicBottom + S(16) - top
             : max(S(220), client.Height() - margin - top);
         const CRect frame(x0, top, x0 + contentW, top + height);
         place(IDC_STATIC_GROUP_OTHER, frame.left, frame.top, frame.Width(), frame.Height());
@@ -770,6 +930,9 @@ BOOL CPage1::OnMouseWheel(UINT flags, short delta, CPoint point)
 
 BOOL CPage1::UsesSecondaryText(UINT controlId) const
 {
+	if (CVmessControls::IsSecondaryLabelId(controlId) ||
+		CSubscriptionControls::IsSecondaryLabelId(controlId))
+		return TRUE;
 	switch (controlId)
 	{
 	case CSshAuthControls::LabelId:
@@ -785,6 +948,7 @@ BOOL CPage1::UsesSecondaryText(UINT controlId) const
 	case IDC_STATIC_CHILDFILTER_HINT:
 	case IDC_STATIC_TARGETFILTER_HINT:
 	case IDC_STATIC_UPSTREAM_HINT:
+	case 0x2470:
 		return TRUE;
 	}
 	return CModernDialog::UsesSecondaryText(controlId);
@@ -800,6 +964,10 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 		return FALSE;
 
 	*lpPI = m_ProxyInfo;
+	if (!m_tunFakeIpNotified && lpPI->GetProxyType() != PROXYTYPE_NOPROXY &&
+		TunConflict::FakeIp(ntohl(pPRCC->dstAddr.GetdwIP())) &&
+		::PostMessage(m_hWnd, TunConflict::RouteChanged, 0, 1))
+		m_tunFakeIpNotified = true;
 
 	// RFC 1928 permits an all-zero endpoint when the client cannot reliably
 	// report the address and port used to reach a remote SOCKS server.  The
@@ -899,6 +1067,62 @@ BOOL CPage1::GetProxySettings(LPProxySettingsInfo lpPSI)
 	return TRUE;
 }
 
+BOOL CPage1::IsSystemProxyIsolationEnabled()
+{
+	return g_ini.GetInt(L"options", L"IsolateSystemProxy", 1) != 0;
+}
+
+BOOL CPage1::GetProxyTimezoneInfo(LPProxyTimezonePayload payload)
+{
+	if (!payload)
+		return FALSE;
+	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+	if (!m_runtimeSettingsValid)
+		return FALSE;
+	*payload = m_runtimeTimezone;
+	return IsValidTimezonePayload(*payload);
+}
+
+DWORD CPage1::GetProxyLanguage()
+{
+	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+	if (!m_runtimeSettingsValid) return PROXY_LANGUAGE_SYSTEM;
+	if (m_runtimeLanguageMode == 1 && m_runtimeLanguage != PROXY_LANGUAGE_SYSTEM &&
+		static_cast<LONG>(m_runtimeLanguageExpires - GetTickCount()) <= 0)
+	{
+		if (!m_runtimeLanguageRefreshRequested && g_MainTab)
+		{
+			auto page = g_MainTab->GetPage3();
+			if (page)
+				m_runtimeLanguageRefreshRequested = ::PostMessage(page->GetSafeHwnd(), WM_LANGUAGE_PROBE_EXPIRED, 0, 0) != FALSE;
+		}
+		return PROXY_LANGUAGE_SYSTEM;
+	}
+	return m_runtimeLanguage;
+}
+
+static DWORD ManualProxyLanguage(int mode, const CString& tag)
+{
+	if (mode != 2) return PROXY_LANGUAGE_SYSTEM;
+	if (tag == L"zh-CN") return PROXY_LANGUAGE_CHINESE;
+	if (tag == L"en-US") return PROXY_LANGUAGE_ENGLISH;
+	return PROXY_LANGUAGE_SYSTEM;
+}
+
+BOOL CPage1::BuildTimezonePayload(ProxyTimezonePayload& payload) const
+{
+	ZeroMemory(&payload, sizeof(payload));
+	payload.version = PROXY_TIMEZONE_PAYLOAD_VERSION;
+	payload.size = sizeof(payload);
+	if (m_timezoneMode != TIMEZONE_MODE_MANUAL || m_manualTimezoneKey.IsEmpty())
+		return TRUE;
+	if (TimezoneCatalog::Load(m_manualTimezoneKey, payload))
+		return TRUE;
+	// Preserve an imported or edited key that is unavailable on this machine,
+	// while keeping new processes on the real system timezone.
+	return TRUE;
+}
+
 BOOL CPage1::GetProxySettingsFromUi(LPProxySettingsInfo lpPSI)
 {
 	if (!lpPSI)
@@ -938,17 +1162,17 @@ BOOL CPage1::GetSettings(OUT LPProxyInfo lpPI)
 {
 	m_settingsValidationKey = _T("profile.invalid_endpoint");
 	m_settingsValidationName.Empty();
+	m_vmessValidationMessage.Empty();
 
 	CString szType, szHost, szPort, szUser, szPass, szTransportPsk;
 
-	const int typeIndex = m_cbProxyType.GetCurSel();
-	if (typeIndex == CB_ERR)
+	szType = GetSelectedProtocolType();
+	if (szType.IsEmpty())
 	{
 		m_settingsValidationKey = L"profile.unsupported_type";
 		return FALSE;
 	}
-	m_cbProxyType.GetLBText(typeIndex, szType);
-	if (szType != L"NOPROXY" && szType != L"SOCKS5" && szType != L"HTTP" && szType != L"SSH")
+	if (szType != L"NOPROXY" && szType != L"SOCKS5" && szType != L"HTTP" && szType != L"SSH" && szType != L"VMESS" && szType != L"SUBSCRIPTION")
 	{
 		m_settingsValidationKey = L"profile.unsupported_type";
 		return FALSE;
@@ -969,6 +1193,39 @@ BOOL CPage1::GetSettings(OUT LPProxyInfo lpPI)
 	pi.strProxyUser = szUser;
 	pi.strProxyPass = szPass;
 	pi.reserved = transportMode;
+
+	if (szType == L"SUBSCRIPTION")
+	{
+		CString url = m_subscriptionControls.ReadUrl();
+		CString lowerUrl = url;
+		lowerUrl.MakeLower();
+		if (url.IsEmpty() || (lowerUrl.Left(7) != L"http://" && lowerUrl.Left(8) != L"https://"))
+		{
+			m_settingsValidationKey = L"sub.err_url_invalid";
+			return FALSE;
+		}
+		pi.strProxyHost = _T("");
+		pi.nProxyPort = 0;
+		pi.strProxyUser = _T("");
+		pi.strProxyPass = _T("");
+		pi.reserved = PROXY_TRANSPORT_PLAIN;
+		SecureZeroMemory(pi.strTransportPsk.szbuf, sizeof(pi.strTransportPsk.szbuf));
+		*lpPI = pi;
+		return TRUE;
+	}
+
+	if (szType == L"VMESS")
+	{
+		Vmess::VmessNode vmessNode;
+		if (!ReadAndValidateVmessFromUi(vmessNode))
+			return FALSE;
+		pi.strProxyUser = _T("");
+		pi.strProxyPass = _T("");
+		pi.reserved = PROXY_TRANSPORT_PLAIN;
+		SecureZeroMemory(pi.strTransportPsk.szbuf, sizeof(pi.strTransportPsk.szbuf));
+		*lpPI = pi;
+		return TRUE;
+	}
 
 	if (szType.CompareNoCase(_T("NOPROXY")) == 0)
 	{
@@ -1071,7 +1328,10 @@ BOOL CPage1::ApplyDohSettings(ProxyInfo& proxy)
     m_settingsValidationKey = L"profile.doh_unavailable";
     if (!ProxySupportsOptionalModules()) return FALSE;
     m_settingsValidationKey = L"profile.doh_requires_proxy";
-    if (proxy.GetProxyType() == PROXYTYPE_NOPROXY) return FALSE;
+    if (proxy.GetProxyType() == PROXYTYPE_NOPROXY &&
+        _stricmp(proxy.strProxyType, "VMESS") != 0 &&
+        _stricmp(proxy.strProxyType, "SUBSCRIPTION") != 0)
+        return FALSE;
     m_settingsValidationKey = L"profile.invalid_doh";
     CString url, ips;
     m_editDohUrl.GetWindowText(url); m_editDohBootstrap.GetWindowText(ips);
@@ -1086,6 +1346,8 @@ BOOL CPage1::ApplyDohSettings(ProxyInfo& proxy)
 
 CString CPage1::SettingsValidationMessage() const
 {
+	if (!m_vmessValidationMessage.IsEmpty())
+		return m_vmessValidationMessage;
 	// Chain errors name the hop; the others take no argument.
 	return m_settingsValidationName.IsEmpty()
 		? Localization::Get(m_settingsValidationKey)
@@ -1141,6 +1403,363 @@ void CPage1::GetSavedProfileNames(std::vector<CString>& names)
 	}
 }
 
+CString CPage1::GetCustomGroupName() const
+{
+	CString custom = g_ini.GetString(L"options", L"CustomGroupName");
+	custom.Trim();
+	if (custom.IsEmpty())
+		return Localization::Get(L"profile.group_custom");
+	return custom;
+}
+
+void CPage1::SetCustomGroupName(const CString& name)
+{
+	CString clean = name;
+	clean.Trim();
+	clean.Replace(_T("\r"), _T(""));
+	clean.Replace(_T("\n"), _T(""));
+	g_ini.SetString(L"options", L"CustomGroupName", clean);
+	if (g_MainTab)
+	{
+		if (CPage3* page3 = g_MainTab->GetPage3())
+			page3->RefreshQuickProfileCombo();
+	}
+}
+
+BOOL CPage1::ClassifyProfile(
+	LPCTSTR profileName,
+	bool& outIsDirect,
+	bool& outIsSubscription,
+	bool& outIsCustom,
+	CString& outTypeTag) const
+{
+	outIsDirect = false;
+	outIsSubscription = false;
+	outIsCustom = false;
+	outTypeTag.Empty();
+	if (!profileName || !profileName[0])
+		return FALSE;
+
+	CfgProxyItem item;
+	item.strName = profileName;
+	if (!m_profileStore.Load(item))
+		return FALSE;
+
+	if (item.bSubscription)
+	{
+		outIsSubscription = true;
+		outTypeTag = Localization::Get(L"profile.tag_subscription");
+		return TRUE;
+	}
+	if (item.bChain)
+	{
+		outIsCustom = true;
+		outTypeTag = Localization::Get(L"profile.tag_chain");
+		return TRUE;
+	}
+	if (item.bVmess)
+	{
+		outIsCustom = true;
+		outTypeTag = L"VMESS";
+		return TRUE;
+	}
+	const int type = item.pi.GetProxyType();
+	if (type == PROXYTYPE_NOPROXY)
+	{
+		outIsDirect = true;
+		outTypeTag = Localization::Get(L"profile.tag_direct");
+		return TRUE;
+	}
+	outIsCustom = true;
+	outTypeTag = (type == PROXYTYPE_SSH) ? L"SSH" : (type == PROXYTYPE_SOCKS5 ? L"SOCKS5" : L"HTTP");
+	return TRUE;
+}
+
+BOOL CPage1::GetSubscriptionProbeInfo(
+	LPCTSTR profileName,
+	std::string& outCachePathUtf8,
+	uint16_t& outLiveApiPort,
+	std::string& outLiveApiSecret) const
+{
+	outCachePathUtf8.clear();
+	outLiveApiPort = 0;
+	outLiveApiSecret.clear();
+	if (!profileName || !profileName[0])
+		return FALSE;
+
+	CfgProxyItem item;
+	item.strName = profileName;
+	if (!m_profileStore.Load(item) || !item.bSubscription || item.subscription.id.empty())
+		return FALSE;
+
+	const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+	const std::wstring cachePath = Vmess::GetSubscriptionCachePath(
+		std::wstring(static_cast<LPCWSTR>(cfgDir)), item.subscription.id);
+	if (cachePath.empty() || GetFileAttributesW(cachePath.c_str()) == INVALID_FILE_ATTRIBUTES)
+		return FALSE;
+
+	outCachePathUtf8 = VmessUi::ToUtf8(CString(cachePath.c_str()));
+	if (outCachePathUtf8.empty())
+		return FALSE;
+
+	if (m_vmessCore)
+		m_vmessCore->TryGetActiveSubscriptionController(outCachePathUtf8, outLiveApiPort, outLiveApiSecret);
+	return TRUE;
+}
+
+void CPage1::GetCustomProfileProbeSpec(
+	std::vector<Vmess::CustomMihomoProbeEntry>& outMihomoEntries,
+	std::vector<NativeProbeRoute>& outNativeRoutes) const
+{
+	outMihomoEntries.clear();
+	outNativeRoutes.clear();
+
+	auto tryConvertMihomoSingle = [](const CfgProxyItem& item, const CString& name, Vmess::CustomMihomoProbeEntry& out) -> bool {
+		if (item.bVmess)
+		{
+			out = Vmess::CustomMihomoProbeEntry();
+			out.type = Vmess::CustomMihomoProbeEntry::VMESS;
+			out.name = VmessUi::ToUtf8(name);
+			out.vmess = item.vmess;
+			return true;
+		}
+		if (item.bChain || item.bSubscription || item.nTransportMode == PROXY_TRANSPORT_GONC_TLS_PSK)
+			return false;
+		ProxyInfo pi = item.pi;
+		const int type = pi.GetProxyType();
+		if (type != PROXYTYPE_SOCKS5 && type != PROXYTYPE_HTTP11 && type != PROXYTYPE_HTTP10)
+			return false;
+		out = Vmess::CustomMihomoProbeEntry();
+		out.type = (type == PROXYTYPE_SOCKS5) ? Vmess::CustomMihomoProbeEntry::SOCKS5 : Vmess::CustomMihomoProbeEntry::HTTP;
+		out.name = VmessUi::ToUtf8(name);
+		CString h(pi.strProxyHost.szbuf);
+		h.Trim();
+		out.host = VmessUi::ToUtf8(h);
+		out.port = static_cast<uint16_t>(pi.nProxyPort);
+		out.username = VmessUi::ToUtf8(CString(pi.strProxyUser.szbuf));
+		out.password = VmessUi::ToUtf8(CString(pi.strProxyPass.szbuf));
+		return true;
+	};
+
+	std::vector<CustomProfileEntry> entries;
+	GetCustomProfiles(entries);
+	for (size_t i = 0; i < entries.size(); ++i)
+	{
+		CfgProxyItem item;
+		item.strName = entries[i].name;
+		if (!m_profileStore.Load(item))
+			continue;
+
+		if (item.bChain)
+		{
+			if (item.chainHops.size() < 2)
+				continue;
+			Vmess::CustomMihomoProbeEntry chainEntry;
+			chainEntry.type = Vmess::CustomMihomoProbeEntry::CHAIN;
+			chainEntry.name = VmessUi::ToUtf8(entries[i].name);
+			bool allMihomo = true;
+			for (size_t h = 0; h < item.chainHops.size(); ++h)
+			{
+				CfgProxyItem hopCfg;
+				hopCfg.strName = item.chainHops[h];
+				Vmess::CustomMihomoProbeEntry hopEntry;
+				if (!m_profileStore.Load(hopCfg) || !tryConvertMihomoSingle(hopCfg, item.chainHops[h], hopEntry))
+				{
+					allMihomo = false;
+					break;
+				}
+				chainEntry.chainHops.push_back(hopEntry);
+			}
+			if (allMihomo)
+			{
+				outMihomoEntries.push_back(chainEntry);
+			}
+			else
+			{
+				NativeProbeRoute route;
+				route.profileName = entries[i].name;
+				CString errKey, errName;
+				if (m_profileStore.ResolveChain(item.chainHops, route.chain, errKey, errName) && route.chain.size() >= 2)
+				{
+					route.firstHop = route.chain[0];
+					outNativeRoutes.push_back(route);
+				}
+			}
+			continue;
+		}
+
+		Vmess::CustomMihomoProbeEntry singleEntry;
+		if (tryConvertMihomoSingle(item, entries[i].name, singleEntry))
+		{
+			outMihomoEntries.push_back(singleEntry);
+			continue;
+		}
+
+		NativeProbeRoute route;
+		route.profileName = entries[i].name;
+		route.firstHop = item.pi;
+		route.firstHop.szItemName = entries[i].name;
+		route.firstHop.reserved = (item.nTransportMode == PROXY_TRANSPORT_GONC_TLS_PSK)
+			? PROXY_TRANSPORT_GONC_TLS_PSK : PROXY_TRANSPORT_PLAIN;
+		SecureZeroMemory(route.firstHop.strTransportPsk.szbuf, sizeof(route.firstHop.strTransportPsk.szbuf));
+		if (route.firstHop.GetProxyType() == PROXYTYPE_SSH)
+		{
+			if (!SshProfile::ValidFingerprint(item.strTransportPsk) ||
+				!SshProfile::Encode(item.strTransportPsk, route.firstHop.strTransportPsk.szbuf))
+			{
+				continue;
+			}
+		}
+		else if (route.firstHop.reserved == PROXY_TRANSPORT_GONC_TLS_PSK)
+		{
+			const int required = WideCharToMultiByte(CP_UTF8, 0, item.strTransportPsk,
+				item.strTransportPsk.GetLength(), NULL, 0, NULL, NULL);
+			if (required <= 0 || required >= static_cast<int>(sizeof(route.firstHop.strTransportPsk.szbuf)))
+				continue;
+			WideCharToMultiByte(CP_UTF8, 0, item.strTransportPsk, item.strTransportPsk.GetLength(),
+				route.firstHop.strTransportPsk.szbuf, required, NULL, NULL);
+			route.firstHop.strTransportPsk.szbuf[required] = '\0';
+		}
+		outNativeRoutes.push_back(route);
+	}
+}
+
+void CPage1::GetCustomProfiles(std::vector<CustomProfileEntry>& outEntries) const
+{
+	outEntries.clear();
+	const int count = m_cfgls.GetCount();
+	for (int i = 0; i < count; ++i)
+	{
+		CString name;
+		m_cfgls.GetLBText(i, name);
+		if (name.IsEmpty())
+			continue;
+		bool isDirect = false, isSub = false, isCustom = false;
+		CString typeTag;
+		if (ClassifyProfile(name, isDirect, isSub, isCustom, typeTag) && isCustom)
+		{
+			CustomProfileEntry entry;
+			entry.name = name;
+			entry.typeTag = typeTag;
+			outEntries.push_back(entry);
+		}
+	}
+}
+
+namespace
+{
+class CRenameCustomGroupDialog : public CDialog
+{
+public:
+	CRenameCustomGroupDialog(const CString& initialName, CWnd* parent)
+		: m_name(initialName)
+	{
+		struct TemplateData
+		{
+			DLGTEMPLATE dlg;
+			WORD menu;
+			WORD wndClass;
+			WORD title;
+		};
+		static TemplateData tmpl = {};
+		tmpl.dlg.style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
+		tmpl.dlg.cx = 220;
+		tmpl.dlg.cy = 84;
+		InitModalIndirect(&tmpl.dlg, parent);
+	}
+	CString m_name;
+
+protected:
+	BOOL OnInitDialog() override
+	{
+		CDialog::OnInitDialog();
+		SetWindowText(Localization::Get(L"profile.rename_custom_group_title"));
+		UiTheme::CreateUiFont(m_font, m_hWnd, 9, FW_NORMAL);
+		m_bgBrush.CreateSolidBrush(UiTheme::PageBackground());
+
+		const int w = UiTheme::ScaleForWindow(m_hWnd, 380);
+		const int h = UiTheme::ScaleForWindow(m_hWnd, 152);
+		SetWindowPos(NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
+		CenterWindow(GetParent());
+
+		CRect rc;
+		GetClientRect(&rc);
+		const int pad = UiTheme::ScaleForWindow(m_hWnd, 14);
+		const int labelH = UiTheme::ScaleForWindow(m_hWnd, 20);
+		const int editH = UiTheme::ScaleForWindow(m_hWnd, 26);
+		const int btnW = UiTheme::ScaleForWindow(m_hWnd, 80);
+		const int btnH = UiTheme::ScaleForWindow(m_hWnd, 28);
+
+		m_prompt.Create(Localization::Get(L"profile.rename_custom_group_prompt"),
+			WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+			CRect(pad, pad, rc.Width() - pad, pad + labelH), this, 0x2471);
+		m_prompt.SetFont(&m_font);
+
+		const int editTop = pad + labelH + UiTheme::ScaleForWindow(m_hWnd, 6);
+		m_edit.Create(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+			CRect(pad, editTop, rc.Width() - pad, editTop + editH), this, 0x2472);
+		m_edit.SetFont(&m_font);
+		m_edit.SetWindowText(m_name);
+		m_edit.SetSel(0, -1);
+
+		const int btnTop = rc.Height() - pad - btnH;
+		m_btnCancel.Create(Localization::Get(L"common.cancel"),
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+			CRect(rc.Width() - pad - btnW, btnTop, rc.Width() - pad, btnTop + btnH), this, IDCANCEL);
+		m_btnCancel.SetFont(&m_font);
+		m_btnCancel.SetVisualStyle(CModernButton::STYLE_SECONDARY);
+		m_btnCancel.SetBackdropColor(UiTheme::PageBackground());
+
+		m_btnOk.Create(Localization::Get(L"common.ok"),
+			WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+			CRect(rc.Width() - pad - btnW * 2 - UiTheme::ScaleForWindow(m_hWnd, 8), btnTop,
+				rc.Width() - pad - btnW - UiTheme::ScaleForWindow(m_hWnd, 8), btnTop + btnH), this, IDOK);
+		m_btnOk.SetFont(&m_font);
+		m_btnOk.SetVisualStyle(CModernButton::STYLE_PRIMARY);
+		m_btnOk.SetBackdropColor(UiTheme::PageBackground());
+
+		m_edit.SetFocus();
+		return FALSE;
+	}
+	void OnOK() override
+	{
+		m_edit.GetWindowText(m_name);
+		m_name.Trim();
+		CDialog::OnOK();
+	}
+	afx_msg HBRUSH OnCtlColor(CDC* pDC, CWnd* pWnd, UINT nCtlColor)
+	{
+		if (nCtlColor == CTLCOLOR_DLG || nCtlColor == CTLCOLOR_STATIC)
+		{
+			pDC->SetBkColor(UiTheme::PageBackground());
+			pDC->SetTextColor(UiTheme::TextPrimary());
+			return static_cast<HBRUSH>(m_bgBrush.GetSafeHandle());
+		}
+		return CDialog::OnCtlColor(pDC, pWnd, nCtlColor);
+	}
+	DECLARE_MESSAGE_MAP()
+
+private:
+	CFont m_font;
+	CBrush m_bgBrush;
+	CStatic m_prompt;
+	CSoftEdit m_edit;
+	CModernButton m_btnOk;
+	CModernButton m_btnCancel;
+};
+
+BEGIN_MESSAGE_MAP(CRenameCustomGroupDialog, CDialog)
+	ON_WM_CTLCOLOR()
+END_MESSAGE_MAP()
+}
+
+void CPage1::OnRenameCustomGroup()
+{
+	CRenameCustomGroupDialog dlg(GetCustomGroupName(), this);
+	if (dlg.DoModal() == IDOK)
+		SetCustomGroupName(dlg.m_name);
+}
+
 void CPage1::SetProfileDirty(BOOL dirty)
 {
 	m_profileDirty = dirty;
@@ -1177,12 +1796,13 @@ void CPage1::OnProtocolChanged()
 {
     // A TLS PSK and an SSH host-key pin have different meanings.
     const bool wasSsh = m_editTransportPsk.GetPasswordChar() == 0;
-    CString protocol; m_cbProxyType.GetWindowText(protocol);
+    const CString protocol = GetSelectedProtocolType();
     ProxyInfo selectedProxy;
     selectedProxy.strProxyType = protocol;
     // Apply the default on a protocol selection, not on every UI refresh,
     // so users can still explicitly choose to allow direct UDP traffic.
     if (!m_loadingProfile && m_cbProxyType.GetCurSel() != CB_ERR &&
+        protocol != L"VMESS" && protocol != L"SUBSCRIPTION" &&
         !ProxyTransportPolicy::SupportsUdpProxy(selectedProxy.GetProxyType()))
         m_btnBlockUDP.SetCheck(BST_CHECKED);
     if (wasSsh || protocol == L"SSH") m_editTransportPsk.SetWindowText(L"");
@@ -1194,6 +1814,10 @@ void CPage1::OnProtocolChanged()
         m_advancedOpen = TRUE; UpdateAdvancedCaption();
         CString port; m_edit_Port.GetWindowText(port);
         if (port.IsEmpty() || port == L"7890" || port == L"1080" || port == L"8080") m_edit_Port.SetWindowText(L"22");
+    } else if (protocol == L"VMESS") {
+        CString port; m_edit_Port.GetWindowText(port);
+        if (port.IsEmpty() || port == L"7890" || port == L"1080" || port == L"8080" || port == L"22")
+            m_edit_Port.SetWindowText(L"443");
     }
     OnProfileFieldChanged(); LayoutSettingsPage();
 }
@@ -1214,14 +1838,14 @@ void CPage1::UpdateTransportEnable()
 {
 	if (!m_editTransportPsk.GetSafeHwnd() || !m_cbTransport.GetSafeHwnd())
 		return;
-	CString proxyType;
+	CString proxyType = GetSelectedProtocolType();
 	const int typeIndex = m_cbProxyType.GetCurSel();
-	if (typeIndex != CB_ERR)
-		m_cbProxyType.GetLBText(typeIndex, proxyType);
 	ProxyInfo selectedProxy;
 	selectedProxy.strProxyType = proxyType;
 	const int selectedProxyType = selectedProxy.GetProxyType();
     const BOOL ssh = selectedProxyType == PROXYTYPE_SSH;
+	const BOOL vmess = !m_chainMode && proxyType.CompareNoCase(_T("VMESS")) == 0;
+	const BOOL sub = !m_chainMode && proxyType.CompareNoCase(_T("SUBSCRIPTION")) == 0;
 	// A chain's own (hidden) server fields do not describe the route.
 	const BOOL direct = !m_chainMode && proxyType.CompareNoCase(_T("NOPROXY")) == 0;
 	const CString group = Localization::Get(m_chainMode ? L"page1.chain_group" :
@@ -1229,6 +1853,8 @@ void CPage1::UpdateTransportEnable()
 	const CString hint = m_chainMode ? Localization::Get(L"page1.chain_hint") :
 		typeIndex == CB_ERR ? Localization::Get(L"profile.unsupported_type") :
 		direct ? Localization::Get(L"page1.direct_hint") :
+        vmess ? Localization::Get(L"vmess.hint") :
+        sub ? Localization::Get(L"sub.hint") :
         ssh ? Localization::Get(L"page1.ssh_hint") :
 		m_firstRunGuide ? Localization::Get(L"page1.first_run_hint") : CString();
 	CString previousHint, previousGroup;
@@ -1265,7 +1891,7 @@ void CPage1::UpdateTransportEnable()
 	{
 		// UDP never goes through a chain.
 		const BOOL supportsUdp = !m_chainMode &&
-			typeIndex != CB_ERR && ProxyTransportPolicy::SupportsUdpProxy(selectedProxyType);
+			typeIndex != CB_ERR && (vmess || sub || ProxyTransportPolicy::SupportsUdpProxy(selectedProxyType));
 		if ((typeIndex != CB_ERR || m_chainMode) && !supportsUdp)
 			m_btnHookUDP.SetCheck(BST_UNCHECKED);
 		m_btnHookUDP.EnableWindow(supportsUdp);
@@ -1381,7 +2007,7 @@ void CPage1::OnCbnEditchangeComboCfgs()
 	SetProfileDirty(TRUE);
 }
 
-BOOL CPage1::SaveCurrentProfile(LPCTSTR profileName)
+BOOL CPage1::SaveCurrentProfile(LPCTSTR profileName, bool refreshSubscription)
 {
 	CfgProxyItem item;
 	if (profileName && profileName[0])
@@ -1432,7 +2058,10 @@ BOOL CPage1::SaveCurrentProfile(LPCTSTR profileName)
 	if (!ValidateDnsRedirectSettings(TRUE))
 		return FALSE;
 
+	const std::string prevSubUrl = m_currentSubscription.url;
 	UIGetCfg(&item);
+	if (item.bSubscription && item.subscription.url != prevSubUrl && !refreshSubscription)
+		item.subscription.refreshPending = true;
 	if (!m_profileStore.Save(item))
 	{
 		const CString reason = ConfigStorage::ErrorText(GetLastError());
@@ -1440,6 +2069,8 @@ BOOL CPage1::SaveCurrentProfile(LPCTSTR profileName)
 			Localization::Get(L"profile.save_failed_title"), MB_ICONERROR);
 		return FALSE;
 	}
+	if (item.bSubscription)
+		m_currentSubscription = item.subscription;
 
 	int index = m_cfgls.FindStringExact(-1, item.strName);
 	if (index == CB_ERR)
@@ -1453,6 +2084,17 @@ BOOL CPage1::SaveCurrentProfile(LPCTSTR profileName)
 	m_draftProfileName = item.strName;
 	SetProfileDirty(FALSE);
 	EndFirstRunGuide();
+
+	if (refreshSubscription && item.bSubscription && !item.subscription.url.empty())
+	{
+		const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+		const std::wstring cachePath = Vmess::GetSubscriptionCachePath(
+			std::wstring(static_cast<LPCWSTR>(cfgDir)), item.subscription.id);
+		const bool cacheMissing = cachePath.empty() ||
+			GetFileAttributesW(cachePath.c_str()) == INVALID_FILE_ATTRIBUTES;
+		if (cacheMissing || item.subscription.refreshPending || item.subscription.url != prevSubUrl)
+			StartSubscriptionRefresh(item.strName, item.subscription, false);
+	}
 	return TRUE;
 }
 
@@ -1493,6 +2135,7 @@ BOOL CPage1::ConfirmDiscardUnsavedChanges()
 
 BOOL CPage1::StartProxy(BOOL showErrors)
 {
+	if (m_tunDecision) return FALSE;
 	if (m_proxyController.IsRunning())
 		return TRUE;
 
@@ -1526,6 +2169,53 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 	if (!ValidateDnsRedirectSettings(showErrors))
 		return FALSE;
 
+	const BOOL isVmess = IsVmessSelected();
+	const BOOL isSub = IsSubscriptionSelected();
+	const bool monitorTun = isVmess || isSub || proxyInfo.GetProxyType() != PROXYTYPE_NOPROXY;
+	TunConflict::ActiveAdapter tunAdapter;
+	if (!ConfirmTunStart(monitorTun, tunAdapter)) return FALSE;
+	Vmess::VmessNode vmessNode;
+	Vmess::SubscriptionNode subNodeInfo;
+	if (isVmess)
+	{
+		if (!ReadAndValidateVmessFromUi(vmessNode))
+		{
+			if (showErrors)
+				MessageBox(SettingsValidationMessage(),
+					Localization::Get(_T("proxy.start_failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+		if (!EnsureCoreAndResolveProxy(GetCurrentProfileName(), Vmess::CoreTarget::FromVmess(vmessNode), &proxyInfo, showErrors, FALSE))
+			return FALSE;
+		if (!ApplyDohSettings(proxyInfo))
+		{
+			if (showErrors)
+				MessageBox(SettingsValidationMessage(),
+					Localization::Get(_T("proxy.start_failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+	}
+	else if (isSub)
+	{
+		Vmess::CoreTarget subTarget;
+		if (!ResolveSubscriptionTargetFromUi(subTarget, subNodeInfo))
+		{
+			if (showErrors)
+				MessageBox(SettingsValidationMessage(),
+					Localization::Get(_T("proxy.start_failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+		if (!EnsureCoreAndResolveProxy(GetCurrentProfileName(), subTarget, &proxyInfo, showErrors, FALSE))
+			return FALSE;
+		if (!ApplyDohSettings(proxyInfo))
+		{
+			if (showErrors)
+				MessageBox(SettingsValidationMessage(),
+					Localization::Get(_T("proxy.start_failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+	}
+
 	CMainTab *pParent = g_MainTab;
 	CPage2 *pPage2 = pParent->GetPage2();
 	CPage3 *pPage3 = pParent->GetPage3();
@@ -1536,26 +2226,55 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 	// UDP never goes through a chain: it stays unhooked (direct or blocked).
 	if (!ProxyTransportPolicy::SupportsUdpProxy(proxyInfo.GetProxyType()) || !chain.empty())
 		runtimeSettings.bHookUDP = FALSE;
+	ProxyTimezonePayload timezonePayload;
+	if (!BuildTimezonePayload(timezonePayload))
+	{
+		if (showErrors)
+			MessageBox(Localization::Get(L"page1.timezone_invalid"),
+				Localization::Get(L"proxy.start_failed_title"), MB_ICONERROR);
+		return FALSE;
+	}
 
 	PublishProfileSnapshots();
 	{
 		CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+		ResetAutoLanguageRouteLocked();
 		m_ProxyInfo = proxyInfo;
 		m_runtimeChain = chain;
 		m_runtimeSettings = runtimeSettings;
+		m_runtimeTimezone = timezonePayload;
+		m_runtimeTimezoneMode = m_timezoneMode;
+		m_runtimeTimezoneKey = m_manualTimezoneKey;
+		m_runtimeLanguage = ManualProxyLanguage(m_languageOverrideMode, m_manualLanguageTag);
+		m_runtimeLanguageMode = m_languageOverrideMode;
+		m_runtimeLanguageTag = m_manualLanguageTag;
+		m_runtimeLanguageRefreshRequested = false;
 		m_runtimeSettingsValid = TRUE;
 	}
 
 	if (m_proxyController.Start(this, pPage2, pPage3))
 	{
+		m_runningVmess = isVmess;
+		m_runningSubscription = isSub;
 		CString runningProfileName = GetCurrentProfileName();
+		m_lastRunningProfileName = runningProfileName;
+		SnapshotRunningConnectionDetails(
+			isVmess != FALSE, isVmess ? &vmessNode : NULL,
+			isSub != FALSE, runningProfileName, isSub ? &subNodeInfo : NULL,
+			proxyInfo, chain, runtimeSettings);
+		ClearProxyRuntimeFailure();
 		pParent->SetRunningProfile(runningProfileName, TRUE);
+		UpdateTunWatch(monitorTun, tunAdapter);
+		pPage3->OnTimezoneRouteChanged();
 		pPage4->UpdateMonitorStatus();
 		m_runtimeDirty = FALSE;
 		UpdateProxyStateUi();
 		UpdateProxyTestStatus();
 		return TRUE;
 	}
+
+	if ((isVmess || isSub) && m_vmessCore)
+		m_vmessCore->Stop();
 
 	{
 		CSingleLock runtimeLock(&m_runtimeLock, TRUE);
@@ -1587,6 +2306,176 @@ CString CPage1::GetCurrentProfileName()
 	return profileName;
 }
 
+BOOL CPage1::GetTimezoneForProfile(LPCTSTR profileName, int& mode, CString& manualKey) const
+{
+	mode = TIMEZONE_MODE_OFF;
+	manualKey.Empty();
+	if (!profileName || !profileName[0])
+		return FALSE;
+	if (m_proxyController.IsRunning() && g_MainTab &&
+		g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0)
+	{
+		CSingleLock lock(const_cast<CCriticalSection*>(&m_runtimeLock), TRUE);
+		if (m_runtimeSettingsValid)
+		{
+			mode = m_runtimeTimezoneMode;
+			manualKey = m_runtimeTimezoneKey;
+			return TRUE;
+		}
+	}
+	CfgProxyItem item;
+	item.strName = profileName;
+	if (!m_profileStore.Load(item))
+		return FALSE;
+	mode = item.timezoneMode;
+	manualKey = item.manualTimezoneKey;
+	return TRUE;
+}
+
+BOOL CPage1::SetTimezoneForProfile(LPCTSTR profileName, int mode, LPCTSTR manualKey)
+{
+	if (!profileName || !profileName[0] ||
+		mode < TIMEZONE_MODE_OFF || mode > TIMEZONE_MODE_MANUAL)
+		return FALSE;
+	if (!m_profileStore.SaveTimezoneSettings(profileName, mode, manualKey))
+		return FALSE;
+	const BOOL runningTarget = m_proxyController.IsRunning() && g_MainTab &&
+		g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0;
+	if (runningTarget)
+	{
+		ProxyTimezonePayload payload = {};
+		payload.version = PROXY_TIMEZONE_PAYLOAD_VERSION;
+		payload.size = sizeof(payload);
+		if (mode == TIMEZONE_MODE_MANUAL && manualKey && manualKey[0] &&
+			!TimezoneCatalog::Load(manualKey, payload))
+		{
+			ZeroMemory(&payload, sizeof(payload));
+			payload.version = PROXY_TIMEZONE_PAYLOAD_VERSION;
+			payload.size = sizeof(payload);
+		}
+		CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+		if (m_runtimeSettingsValid)
+		{
+			m_runtimeTimezone = payload;
+			m_runtimeTimezoneMode = mode;
+			m_runtimeTimezoneKey = manualKey ? manualKey : _T("");
+		}
+	}
+	if (GetCurrentProfileName().CompareNoCase(profileName) == 0)
+	{
+		m_timezoneMode = mode;
+		m_manualTimezoneKey = manualKey ? manualKey : _T("");
+		RefreshTimezoneCheckbox();
+	}
+	return TRUE;
+}
+
+BOOL CPage1::GetLanguageForProfile(const CString& profile, int& mode, CString& tag)
+{
+	mode = 0;
+	tag.Empty();
+	if (profile.IsEmpty()) return FALSE;
+	if (m_proxyController.IsRunning() && g_MainTab &&
+		g_MainTab->GetRunningProfileName().CompareNoCase(profile) == 0)
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		if (m_runtimeSettingsValid)
+		{
+			mode = m_runtimeLanguageMode;
+			tag = m_runtimeLanguageTag;
+			return TRUE;
+		}
+	}
+	CfgProxyItem item;
+	item.strName = profile;
+	if (!m_profileStore.Load(item)) return FALSE;
+	mode = item.languageOverrideMode;
+	tag = item.manualLanguageTag;
+	return TRUE;
+}
+
+BOOL CPage1::SetLanguageForProfile(const CString& profile, int mode, const CString& tag)
+{
+	if (!m_profileStore.SaveLanguageSettings(profile, mode, tag)) return FALSE;
+	if (m_proxyController.IsRunning() && g_MainTab &&
+		g_MainTab->GetRunningProfileName().CompareNoCase(profile) == 0)
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		m_runtimeLanguageMode = mode;
+		m_runtimeLanguageTag = tag;
+		m_runtimeLanguage = ManualProxyLanguage(mode, tag);
+		m_runtimeLanguageRefreshRequested = false;
+	}
+	if (GetCurrentProfileName().CompareNoCase(profile) == 0)
+	{
+		m_languageOverrideMode = mode;
+		m_manualLanguageTag = tag;
+		RefreshTimezoneCheckbox();
+	}
+	return TRUE;
+}
+
+void CPage1::ResetAutoLanguageRouteLocked(bool changing)
+{
+	++m_runtimeRouteRevision;
+	m_runtimeRouteChanging = changing;
+	if (m_runtimeLanguageMode == 1)
+	{
+		m_runtimeLanguage = PROXY_LANGUAGE_SYSTEM;
+		m_runtimeLanguageExpires = 0;
+		m_runtimeLanguageRefreshRequested = false;
+	}
+}
+
+BOOL CPage1::IsRuntimeLanguageRouteCurrent(ULONGLONG routeRevision)
+{
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	return m_runtimeSettingsValid && !m_runtimeRouteChanging && routeRevision == m_runtimeRouteRevision;
+}
+
+BOOL CPage1::SetRuntimeLanguage(DWORD language, DWORD expires, ULONGLONG routeRevision)
+{
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	if (!m_runtimeSettingsValid || m_runtimeLanguageMode != 1 ||
+		m_runtimeRouteChanging || routeRevision != m_runtimeRouteRevision) return FALSE;
+	m_runtimeLanguage = language;
+	m_runtimeLanguageExpires = expires;
+	m_runtimeLanguageRefreshRequested = false;
+	return TRUE;
+}
+
+BOOL CPage1::GetRuntimeTimezoneRoute(ProxyInfo& proxy, ProxyChain& chain, ULONGLONG& revision) const
+{
+	CSingleLock runtimeLock(const_cast<CCriticalSection*>(&m_runtimeLock), TRUE);
+	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning() || m_runtimeRouteChanging)
+		return FALSE;
+	proxy = m_ProxyInfo;
+	chain = m_runtimeChain;
+	revision = m_runtimeRouteRevision;
+	return TRUE;
+}
+
+BOOL CPage1::SetRuntimeTimezonePayload(const ProxyTimezonePayload& payload)
+{
+	if (!IsValidTimezonePayload(payload))
+		return FALSE;
+	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning() || m_runtimeTimezoneMode != TIMEZONE_MODE_AUTO)
+		return FALSE;
+	m_runtimeTimezone = payload;
+	return TRUE;
+}
+
+void CPage1::ResetRuntimeTimezoneForRouteChange()
+{
+	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning())
+		return;
+	ZeroMemory(&m_runtimeTimezone, sizeof(m_runtimeTimezone));
+	m_runtimeTimezone.version = PROXY_TIMEZONE_PAYLOAD_VERSION;
+	m_runtimeTimezone.size = sizeof(m_runtimeTimezone);
+}
+
 CString CPage1::GetSelectedProfileSummary()
 {
 	// Read the same draft that StartProxy uses, without validating or saving it.
@@ -1600,8 +2489,13 @@ CString CPage1::GetSelectedProfileSummary()
 		return name + L" \x00b7 " + Localization::Format(L"launch.profile_chain",
 			route.IsEmpty() ? L"\x2014" : (LPCTSTR)route);
 	}
-	CString type, host, port;
-	m_cbProxyType.GetWindowText(type);
+	CString type = GetSelectedProtocolType(), host, port;
+	if (type.CompareNoCase(L"SUBSCRIPTION") == 0)
+	{
+		const CString node = m_subscriptionControls.GetSelectedNodeName();
+		const CString tag = Localization::Get(L"profile.tag_subscription");
+		return node.IsEmpty() ? (name + L" \x00b7 " + tag) : (name + L" \x00b7 " + tag + L" " + node);
+	}
 	if (type.CompareNoCase(L"NOPROXY") == 0)
 		return name + L" \x00b7 " + Localization::Get(L"launch.profile_direct");
 	m_edit_HostName.GetWindowText(host);
@@ -1622,7 +2516,7 @@ CString CPage1::GetSelectedRecentProfileId()
 
 BOOL CPage1::ApplyRuntimeSettings()
 {
-	if (!m_proxyController.IsRunning())
+	if (m_tunDecision || !m_proxyController.IsRunning())
 		return FALSE;
 
 	ProxyInfo proxyInfo;
@@ -1637,26 +2531,145 @@ BOOL CPage1::ApplyRuntimeSettings()
 	if (!ValidateDnsRedirectSettings(TRUE))
 		return FALSE;
 
+	const BOOL isVmess = IsVmessSelected();
+	const BOOL isSub = IsSubscriptionSelected();
+	const bool monitorTun = isVmess || isSub || proxyInfo.GetProxyType() != PROXYTYPE_NOPROXY;
+	TunConflict::ActiveAdapter tunAdapter = m_tunAcknowledged;
+	if (!m_tunWatching && !ConfirmTunStart(monitorTun, tunAdapter)) return FALSE;
+	Vmess::VmessNode vmessNode;
+	Vmess::SubscriptionNode subNodeInfo;
+	if (isVmess)
+	{
+		if (!ReadAndValidateVmessFromUi(vmessNode))
+		{
+			MessageBox(SettingsValidationMessage(),
+				Localization::Get(_T("apply.failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+		if (!EnsureCoreAndResolveProxy(GetCurrentProfileName(), Vmess::CoreTarget::FromVmess(vmessNode), &proxyInfo, TRUE, TRUE))
+			return FALSE;
+		if (!ApplyDohSettings(proxyInfo))
+		{
+			MessageBox(SettingsValidationMessage(),
+				Localization::Get(_T("apply.failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+	}
+	else if (isSub)
+	{
+		Vmess::CoreTarget subTarget;
+		if (!ResolveSubscriptionTargetFromUi(subTarget, subNodeInfo))
+		{
+			MessageBox(SettingsValidationMessage(),
+				Localization::Get(_T("apply.failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+		if (!EnsureCoreAndResolveProxy(GetCurrentProfileName(), subTarget, &proxyInfo, TRUE, TRUE))
+			return FALSE;
+		if (!ApplyDohSettings(proxyInfo))
+		{
+			MessageBox(SettingsValidationMessage(),
+				Localization::Get(_T("apply.failed_title")), MB_ICONERROR);
+			return FALSE;
+		}
+	}
+
 	if (!GetProxySettingsFromUi(&runtimeSettings))
 		return FALSE;
 	if (!ProxyTransportPolicy::SupportsUdpProxy(proxyInfo.GetProxyType()) || !chain.empty())
 		runtimeSettings.bHookUDP = FALSE;
+	ProxyTimezonePayload timezonePayload;
+	if (!BuildTimezonePayload(timezonePayload))
+	{
+		MessageBox(Localization::Get(L"page1.timezone_invalid"),
+			Localization::Get(L"apply.failed_title"), MB_ICONERROR);
+		return FALSE;
+	}
 
 	PublishProfileSnapshots();
 	{
 		CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+		ResetAutoLanguageRouteLocked();
 		m_ProxyInfo = proxyInfo;
 		m_runtimeChain = chain;
 		m_runtimeSettings = runtimeSettings;
+		m_runtimeTimezone = timezonePayload;
+		m_runtimeTimezoneMode = m_timezoneMode;
+		m_runtimeTimezoneKey = m_manualTimezoneKey;
+		m_runtimeLanguage = ManualProxyLanguage(m_languageOverrideMode, m_manualLanguageTag);
+		m_runtimeLanguageMode = m_languageOverrideMode;
+		m_runtimeLanguageTag = m_manualLanguageTag;
+		m_runtimeLanguageRefreshRequested = false;
 		m_runtimeSettingsValid = TRUE;
 	}
+	// Switching to another proxy type does NOT stop the running mihomo core (design 4.2 R24).
+	m_runningVmess = isVmess;
+	m_runningSubscription = isSub;
+	const CString runningName = GetCurrentProfileName();
+	m_lastRunningProfileName = runningName;
+	SnapshotRunningConnectionDetails(
+		isVmess != FALSE, isVmess ? &vmessNode : NULL,
+		isSub != FALSE, runningName, isSub ? &subNodeInfo : NULL,
+		proxyInfo, chain, runtimeSettings);
+	ClearProxyRuntimeFailure();
 
 	if (g_MainTab)
 		g_MainTab->SetRunningProfile(GetCurrentProfileName(), TRUE);
+	++m_tunRecoveryGeneration;
+	UpdateTunWatch(monitorTun, tunAdapter);
+	if (g_MainTab && g_MainTab->GetPage3())
+		g_MainTab->GetPage3()->OnTimezoneRouteChanged();
 	m_runtimeDirty = FALSE;
 	UpdateProxyStateUi();
 	UpdateProxyTestStatus();
 
+	return TRUE;
+}
+
+BOOL CPage1::SwitchToSavedProfile(LPCTSTR profileName, BOOL hotSwitchIfRunning, BOOL startIfStopped)
+{
+	if (!profileName || !profileName[0] || m_bIsTesting)
+		return FALSE;
+
+	const BOOL running = m_proxyController.IsRunning();
+	if (running && hotSwitchIfRunning &&
+		g_MainTab && g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0 &&
+		!m_runtimeDirty && !m_profileDirty)
+	{
+		return TRUE;
+	}
+
+	if (HasUnsavedProfileChanges() && !ConfirmDiscardUnsavedChanges())
+		return FALSE;
+
+	const CString previousProfile = GetCurrentProfileName();
+	if (!LoadProfileByName(profileName))
+		return FALSE;
+
+	if (running)
+	{
+		if (!hotSwitchIfRunning)
+			return TRUE;
+		if (ApplyRuntimeSettings())
+		{
+			if (g_MainTab)
+				g_MainTab->ShowTransientStatus(
+					Localization::Format(_T("proxy.switched_profile"), profileName),
+					CStatusLabel::TONE_SUCCESS);
+			return TRUE;
+		}
+		if (!previousProfile.IsEmpty() && previousProfile.CompareNoCase(profileName) != 0)
+			LoadProfileByName(previousProfile);
+		return FALSE;
+	}
+
+	if (startIfStopped)
+		return StartProxyFromUi();
+
+	if (g_MainTab)
+		g_MainTab->RefreshSidebarStatus();
+	if (CWnd* mainWnd = AfxGetMainWnd())
+		mainWnd->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
 	return TRUE;
 }
 
@@ -1669,6 +2682,8 @@ BOOL CPage1::StopProxy()
 {
 	if (!m_proxyController.IsRunning())
 	{
+		++m_tunRecoveryGeneration;
+		UpdateTunWatch(false);
 		if (g_MainTab)
 			g_MainTab->SetRunningProfile(NULL, FALSE);
 		return TRUE;
@@ -1679,12 +2694,21 @@ BOOL CPage1::StopProxy()
 
 	if (m_proxyController.Stop())
 	{
+		++m_tunRecoveryGeneration;
+		UpdateTunWatch(false);
+		ClearProxyRuntimeFailure();
+		if ((m_runningVmess || m_runningSubscription) && m_vmessCore)
+			m_vmessCore->Stop();
+		m_runningVmess = FALSE;
+		m_runningSubscription = FALSE;
 		{
 			CSingleLock runtimeLock(&m_runtimeLock, TRUE);
 			m_runtimeSettingsValid = FALSE;
+			ZeroMemory(&m_runtimeTimezone, sizeof(m_runtimeTimezone));
 		}
 		m_runtimeDirty = FALSE;
 		pParent->SetRunningProfile(NULL, FALSE);
+		pParent->GetPage3()->OnTimezoneRouteChanged();
 		pPage4->UpdateMonitorStatus();
 		UpdateProxyStateUi();
 		return TRUE;
@@ -1724,9 +2748,39 @@ CString CPage1::QuicUdpWarning()
 
 void CPage1::OnDestroy()
 {
+	if (g_MainTab)
+	{
+		g_ini.SetInt(L"options", L"LastProxyRunning", IsProxyRunning() ? 1 : 0);
+		CfgProxyItem selected;
+		selected.strName = GetSelectedProfileName();
+		if (!selected.strName.IsEmpty() && m_profileStore.Load(selected))
+		{
+			m_profileStore.SetLastSelected(selected.strName);
+			const CString node = m_subscriptionControls.GetSelectedNodeName();
+			if (selected.bSubscription && IsSubscriptionSelected() && !node.IsEmpty() &&
+				selected.subscription.id == m_currentSubscription.id &&
+				selected.subscription.selectedNode != VmessUi::ToUtf8(node))
+			{
+				selected.subscription.selectedNode = VmessUi::ToUtf8(node);
+				m_profileStore.SaveSubscriptionData(selected.strName, selected.subscription);
+			}
+		}
+	}
+	++m_tunRecoveryGeneration;
+	m_tunWatching = false;
+	KillTimer(TunConflict::DebounceTimer);
+	m_tunWatcher.Stop();
 	++m_testGeneration;
 	m_testCompletionPending = false;
 	if (m_pProxyTester) { m_pProxyTester->Release(); m_pProxyTester = NULL; }
+	// On host exit, shut down the sidecar while preserving wasCoreRunning for next-launch recovery.
+	if (m_vmessCore)
+	{
+		m_vmessCore->SetStateCallback(nullptr);
+		m_vmessCore->ShutdownForHostExit();
+		m_runningVmess = FALSE;
+		m_runningSubscription = FALSE;
+	}
 	CModernDialog::OnDestroy();
 
 	// TODO: 在此处添加消息处理程序代码
@@ -1804,6 +2858,38 @@ void CPage1::OnBnClickedTestproxy()
 		m_staticTestProxy.SetStatus(Localization::Get(_T("status.invalid_config")), CStatusLabel::TONE_DANGER);
 		m_proxyTestPhase = PROXY_TEST_NONE;
 		return;
+	}
+	if (IsVmessSelected())
+	{
+		Vmess::VmessNode vmessNode;
+		if (!ReadAndValidateVmessFromUi(vmessNode) ||
+			!EnsureCoreAndResolveProxy(GetCurrentProfileName(), Vmess::CoreTarget::FromVmess(vmessNode), &testProxyInfo, TRUE, FALSE) ||
+			!ApplyDohSettings(testProxyInfo))
+		{
+			m_staticTestProxy.SetStatus(Localization::Get(_T("status.test_failed")), CStatusLabel::TONE_DANGER);
+			m_proxyTestPhase = PROXY_TEST_NONE;
+			return;
+		}
+	}
+	else if (IsSubscriptionSelected())
+	{
+		Vmess::CoreTarget subTarget;
+		Vmess::SubscriptionNode subNodeInfo;
+		if (!ResolveSubscriptionTargetFromUi(subTarget, subNodeInfo))
+		{
+			MessageBox(SettingsValidationMessage(),
+				Localization::Get(_T("test.invalid_title")), MB_ICONERROR);
+			m_staticTestProxy.SetStatus(Localization::Get(_T("status.invalid_config")), CStatusLabel::TONE_DANGER);
+			m_proxyTestPhase = PROXY_TEST_NONE;
+			return;
+		}
+		if (!EnsureCoreAndResolveProxy(GetCurrentProfileName(), subTarget, &testProxyInfo, TRUE, FALSE) ||
+			!ApplyDohSettings(testProxyInfo))
+		{
+			m_staticTestProxy.SetStatus(Localization::Get(_T("status.test_failed")), CStatusLabel::TONE_DANGER);
+			m_proxyTestPhase = PROXY_TEST_NONE;
+			return;
+		}
 	}
 	m_testProxyInfo = testProxyInfo;
 	m_testChainNames = !m_testChain.empty() ? m_chainHops : std::vector<CString>();
@@ -2372,10 +3458,36 @@ void CPage1::OnCfgoptLoad()
 
 void CPage1::OnCfgoptSave()
 {
+	SaveEditedProfile(true);
+}
+
+void CPage1::OnCfgoptSaveOnly()
+{
+	if (m_profileDirty)
+		SaveEditedProfile(false);
+}
+
+void CPage1::SaveEditedProfile(bool apply)
+{
 	m_cfgls.GetWindowText(m_draftProfileName);
 	m_draftProfileName.Trim();
-	if (!SaveCurrentProfile(m_draftProfileName))
+	if (!SaveCurrentProfile(m_draftProfileName, apply))
 		return;
+
+	if (!apply)
+	{
+		ShowProfileNotice(Localization::Get(L"profile.saved_only"), NULL, CStatusLabel::TONE_SUCCESS);
+		return;
+	}
+
+	if (g_MainTab)
+	{
+		if (CPage3* page3 = g_MainTab->GetPage3())
+		{
+			page3->InvalidateLatencyCache();
+			page3->RefreshQuickProfileCombo();
+		}
+	}
 
 	if (m_proxyController.IsRunning() && ApplyRuntimeSettings())
 	{
@@ -2422,6 +3534,14 @@ void CPage1::OnCfgoptDelete()
 			m_loadedProfileName.Empty();
 			m_draftProfileName = strName;
 			SetProfileDirty(TRUE);
+			if (g_MainTab)
+			{
+				if (CPage3* page3 = g_MainTab->GetPage3())
+				{
+					page3->InvalidateLatencyCache();
+					page3->RefreshQuickProfileCombo();
+				}
+			}
 		}
 	}
 }
@@ -2431,8 +3551,27 @@ void CPage1::UILoadCfg( CfgProxyItem *item )
 	m_loadingProfile = TRUE;
 	m_chainMode = item ? item->bChain : FALSE;
     m_sshAuth.Load(item ? &item->pi : NULL);
+	m_vmessControls.Load((item && item->bVmess) ? &item->vmess : NULL);
+	m_currentSubscription = (item && item->bSubscription) ? item->subscription : Vmess::SubscriptionConfig();
+	m_currentSubNodes.clear();
+	if (item && item->bSubscription && !item->subscription.id.empty())
+	{
+		const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+		const std::wstring cachePath = Vmess::GetSubscriptionCachePath(
+			std::wstring(static_cast<LPCWSTR>(cfgDir)), item->subscription.id);
+		std::string parseErr;
+		if (!cachePath.empty())
+			Vmess::LoadCachedSubscriptionNodes(cachePath, m_currentSubNodes, parseErr);
+	}
+	m_subscriptionControls.Load(
+		(item && item->bSubscription) ? &m_currentSubscription : NULL,
+		m_currentSubNodes);
 	if (item == NULL)
 	{
+		m_timezoneMode = TIMEZONE_MODE_OFF;
+		m_manualTimezoneKey.Empty();
+		m_languageOverrideMode = 0;
+		m_manualLanguageTag.Empty();
 		m_cbProxyType.SelectString(0, _T("SOCKS5"));
 		m_edit_HostName.SetWindowText(_T(""));
 		m_edit_Port.SetWindowText(_T("7890"));
@@ -2445,6 +3584,7 @@ void CPage1::UILoadCfg( CfgProxyItem *item )
 		m_btnBlockUDP.SetCheck(BST_UNCHECKED);
 		m_btnBlockIPv6.SetCheck(BST_UNCHECKED);
 		m_btnBlockPing.SetCheck(BST_UNCHECKED);
+		RefreshTimezoneCheckbox();
 		m_btnDNSLocal.SetCheck(BST_UNCHECKED);
 		m_btnDNSRemote.SetCheck(BST_CHECKED);
         m_btnDNSDoh.SetCheck(BST_UNCHECKED);
@@ -2463,6 +3603,10 @@ void CPage1::UILoadCfg( CfgProxyItem *item )
 	}
 	else
 	{
+		m_timezoneMode = item->timezoneMode;
+		m_manualTimezoneKey = item->manualTimezoneKey;
+		m_languageOverrideMode = item->languageOverrideMode;
+		m_manualLanguageTag = item->manualLanguageTag;
 
 		CString szType, szHost, szPort, szUser, szPass;
 
@@ -2477,7 +3621,7 @@ void CPage1::UILoadCfg( CfgProxyItem *item )
 		// Retain unsupported legacy profiles for editing, but do not leave the
 		// previous selection active (which would silently change their protocol).
 		if (szType.CompareNoCase(L"HTTP10") == 0 || szType.CompareNoCase(L"HTTP11") == 0) szType = L"HTTP";
-		m_cbProxyType.SetCurSel(m_cbProxyType.FindStringExact(-1, szType));
+		SelectProtocolType(szType);
 		m_edit_HostName.SetWindowText(szHost);
 		m_edit_Port.SetWindowText(szPort);
 		m_edit_User.SetWindowText(szUser);
@@ -2492,6 +3636,7 @@ void CPage1::UILoadCfg( CfgProxyItem *item )
 		m_btnBlockUDP.SetCheck(item->bBlockUDP ? BST_CHECKED : BST_UNCHECKED);
 		m_btnBlockIPv6.SetCheck(item->bBlockIPv6 ? BST_CHECKED : BST_UNCHECKED);
 		m_btnBlockPing.SetCheck(item->bBlockPing ? BST_CHECKED : BST_UNCHECKED);
+		RefreshTimezoneCheckbox();
 		m_btnHookChildProcess.SetCheck(item->bHookChildProcess ? BST_CHECKED : BST_UNCHECKED);
 		m_btnDNSLocal.SetCheck(item->dnsOpt==PSI_DNSOPT_LOCAL ? BST_CHECKED : BST_UNCHECKED);
 		m_btnDNSRemote.SetCheck(item->dnsOpt == PSI_DNSOPT_REMOTE);
@@ -2539,6 +3684,23 @@ void CPage1::UIGetCfg( CfgProxyItem *item )
 	}
 	item->bChain = m_chainMode;
 	item->chainHops = m_chainHops;
+	item->bVmess = IsVmessSelected();
+	item->vmess = Vmess::VmessNode();
+	if (item->bVmess)
+	{
+		CString hostText, portText;
+		m_edit_HostName.GetWindowText(hostText);
+		m_edit_Port.GetWindowText(portText);
+		m_vmessControls.Read(hostText, portText, item->vmess);
+	}
+	item->bSubscription = IsSubscriptionSelected();
+	item->subscription = Vmess::SubscriptionConfig();
+	if (item->bSubscription)
+	{
+		item->subscription = m_currentSubscription;
+		item->subscription.url = VmessUi::ToUtf8(m_subscriptionControls.ReadUrl());
+		item->subscription.selectedNode = VmessUi::ToUtf8(m_subscriptionControls.GetSelectedNodeName());
+	}
 	item->nTransportMode = m_cbTransport.GetCurSel() ==
 		PROXY_TRANSPORT_GONC_TLS_PSK ? PROXY_TRANSPORT_GONC_TLS_PSK :
 		PROXY_TRANSPORT_PLAIN;
@@ -2555,6 +3717,10 @@ void CPage1::UIGetCfg( CfgProxyItem *item )
 	item->bBlockUDP = m_btnBlockUDP.GetCheck() == BST_CHECKED;
 	item->bBlockIPv6 = m_btnBlockIPv6.GetCheck() == BST_CHECKED;
 	item->bBlockPing = m_btnBlockPing.GetCheck() == BST_CHECKED;
+	item->timezoneMode = m_timezoneMode;
+	item->manualTimezoneKey = m_manualTimezoneKey;
+	item->languageOverrideMode = m_languageOverrideMode;
+	item->manualLanguageTag = m_manualLanguageTag;
 	item->bHookChildProcess = m_btnHookChildProcess.GetCheck() == BST_CHECKED;
 	item->dnsOpt = m_btnDNSDoh.GetCheck() ? PSI_DNSOPT_DOH : m_btnDNSLocal.GetCheck() ? PSI_DNSOPT_LOCAL : PSI_DNSOPT_REMOTE;
     m_editDohUrl.GetWindowText(item->strDohUrl); item->strDohUrl.Trim();
@@ -2580,6 +3746,47 @@ void CPage1::UIGetCfg( CfgProxyItem *item )
 void CPage1::OnBnClickedHookChildProcess()
 {
 	UpdateChildFilterEnable();
+	OnProfileFieldChanged();
+}
+
+void CPage1::RefreshTimezoneCheckbox()
+{
+	if (m_btnLanguage.GetSafeHwnd())
+		m_btnLanguage.SetCheck(m_languageOverrideMode != 0 ? BST_CHECKED : BST_UNCHECKED);
+	if (!m_btnTimezone.GetSafeHwnd()) return;
+	m_btnTimezone.SetCheck(m_timezoneMode == TIMEZONE_MODE_OFF ? BST_UNCHECKED : BST_CHECKED);
+	if (m_blockPingTip.GetSafeHwnd())
+	{
+		m_timezoneHint = Localization::Get(m_timezoneMode == TIMEZONE_MODE_MANUAL
+			? L"timezone.manual_hint" : L"timezone.new_process_hint");
+		m_blockPingTip.UpdateTipText(m_timezoneHint, &m_btnTimezone);
+	}
+}
+
+void CPage1::OnLanguageClicked()
+{
+	if (m_loadingProfile) return;
+	if (m_btnLanguage.GetCheck() != BST_CHECKED)
+		m_languageOverrideMode = 0;
+	else if (m_languageOverrideMode == 0)
+		m_languageOverrideMode = 1;
+	OnProfileFieldChanged();
+}
+
+void CPage1::OnTimezoneClicked()
+{
+	if (m_loadingProfile)
+		return;
+	if (m_btnTimezone.GetCheck() == BST_CHECKED)
+	{
+		if (m_timezoneMode == TIMEZONE_MODE_OFF)
+			m_timezoneMode = TIMEZONE_MODE_AUTO;
+	}
+	else
+	{
+		m_timezoneMode = TIMEZONE_MODE_OFF;
+	}
+	RefreshTimezoneCheckbox();
 	OnProfileFieldChanged();
 }
 
@@ -2628,10 +3835,11 @@ void CPage1::ShowTab(int nTab)
 {
 	static const int idsBasic[] = {
 		IDC_CHECK_HOOKTCP, IDC_CHECK_HOOK_UDP, IDC_CHECK_HOOKCHILDPROCESS, IDC_CHECK_BLOCKUDP,
-		IDC_CHECK_BLOCK_IPV6, IDC_CHECK_BLOCK_PING,
+		IDC_CHECK_BLOCK_IPV6, IDC_CHECK_BLOCK_PING, 0x2472, 0x2478,
 		IDC_RADIO_DNSLOCAL, IDC_RADIO_DNSREMOTE, IDC_RADIO_DNSDOH, IDC_STATIC_GROUP_OTHER, IDC_STATIC_DNS_LABEL,
         IDC_STATIC_DOH_URL, IDC_EDIT_DOH_URL, IDC_EDIT_DOH_BOOTSTRAP,
-		IDC_CHECK_REDIRECT_PRIVATE_DNS, IDC_EDIT_REDIRECT_DNS };
+		IDC_CHECK_REDIRECT_PRIVATE_DNS, IDC_EDIT_REDIRECT_DNS,
+		0x2470, 0x2471 };
 	static const int idsChild[] = {
 		IDC_EDIT_CHILDFILTER, IDC_RADIO_CHILDFILTER_EXCLUDE, IDC_RADIO_CHILDFILTER_INCLUDE,
 		IDC_STATIC_CHILDFILTER_HINT, IDC_STATIC_CHILDFILTER_GROUP };
@@ -2653,6 +3861,68 @@ void CPage1::ShowTab(int nTab)
 void CPage1::OnBnClickedTabBasic()  { ShowTab(0); }
 void CPage1::OnBnClickedTabChild()  { ShowTab(1); UpdateChildFilterEnable(); }
 void CPage1::OnBnClickedTabTarget() { ShowTab(2); }
+
+void CPage1::OnApplyRecommendedOptions()
+{
+	const CString protocolText = GetSelectedProtocolType();
+	ProxyInfo selectedProxy;
+	selectedProxy.strProxyType = protocolText;
+	const ProxyOptionPreset::ProtocolKind kind = ProxyOptionPreset::ClassifyProtocol(
+		m_chainMode != FALSE,
+		!m_chainMode && IsVmessSelected() != FALSE,
+		!m_chainMode && IsSubscriptionSelected() != FALSE,
+		selectedProxy.GetProxyType());
+
+	const int currentDns = (m_btnDNSDoh.GetCheck() == BST_CHECKED && ProxySupportsOptionalModules())
+		? PSI_DNSOPT_DOH
+		: (m_btnDNSLocal.GetCheck() == BST_CHECKED ? PSI_DNSOPT_LOCAL : PSI_DNSOPT_REMOTE);
+	const ProxyOptionPreset::RecommendedOptions preset =
+		ProxyOptionPreset::ComputeRecommended(kind, currentDns);
+
+	m_btnHookTCP.SetCheck(preset.hookTcp ? BST_CHECKED : BST_UNCHECKED);
+	m_btnHookUDP.SetCheck(preset.hookUdp ? BST_CHECKED : BST_UNCHECKED);
+	m_btnBlockUDP.SetCheck(preset.blockUdp ? BST_CHECKED : BST_UNCHECKED);
+	m_btnBlockIPv6.SetCheck(preset.blockIpv6 ? BST_CHECKED : BST_UNCHECKED);
+	m_btnBlockPing.SetCheck(preset.blockPing ? BST_CHECKED : BST_UNCHECKED);
+	m_btnHookChildProcess.SetCheck(preset.hookChildProcess ? BST_CHECKED : BST_UNCHECKED);
+
+	m_btnDNSLocal.SetCheck(preset.dnsOpt == PSI_DNSOPT_LOCAL ? BST_CHECKED : BST_UNCHECKED);
+	m_btnDNSRemote.SetCheck(preset.dnsOpt == PSI_DNSOPT_REMOTE ? BST_CHECKED : BST_UNCHECKED);
+	m_btnDNSDoh.SetCheck(preset.dnsOpt == PSI_DNSOPT_DOH ? BST_CHECKED : BST_UNCHECKED);
+	m_btnRedirectPrivateDNS.SetCheck(preset.redirectPrivateDns ? BST_CHECKED : BST_UNCHECKED);
+	if (preset.redirectPrivateDns)
+	{
+		CString resolver;
+		m_editRedirectDNS.GetWindowText(resolver);
+		resolver.Trim();
+		if (resolver.IsEmpty())
+			m_editRedirectDNS.SetWindowText(_T("8.8.8.8"));
+	}
+
+	UpdateDnsRedirectEnable();
+	UpdateChildFilterEnable();
+	OnProfileFieldChanged();
+	LayoutSettingsPage();
+
+	if (g_MainTab)
+	{
+		CString label;
+		if (kind == ProxyOptionPreset::ProtocolKind::Chain)
+			label = Localization::Get(L"profile.tag_chain");
+		else if (kind == ProxyOptionPreset::ProtocolKind::Subscription)
+			label = Localization::Get(L"profile.tag_subscription");
+		else if (kind == ProxyOptionPreset::ProtocolKind::Direct)
+			label = Localization::Get(L"profile.tag_direct");
+		else
+			label = protocolText;
+
+		g_MainTab->ShowTransientStatus(
+			kind == ProxyOptionPreset::ProtocolKind::Direct
+				? Localization::Get(L"page1.recommended_applied_direct")
+				: Localization::Format(L"page1.recommended_applied", static_cast<LPCTSTR>(label)),
+			CStatusLabel::TONE_SUCCESS);
+	}
+}
 
 void CPage1::OnCbnSelchangeComboCfgs()
 {
@@ -2778,6 +4048,16 @@ void CPage1::UpdateProxyStateUi()
 		m_btnSaveProfile.EnableWindow(running
 			? (m_profileDirty || m_runtimeDirty) : m_profileDirty);
 	}
+	if (m_btnSaveProfileOnly.GetSafeHwnd())
+	{
+		const bool shown = (m_btnSaveProfileOnly.GetStyle() & WS_VISIBLE) != 0;
+		m_btnSaveProfileOnly.EnableWindow(running && m_profileDirty);
+		if (shown != (running != FALSE))
+		{
+			m_btnSaveProfileOnly.ShowWindow(running ? SW_SHOWNA : SW_HIDE);
+			LayoutSettingsPage();
+		}
+	}
 	UpdateWorkflowCard();
 }
 
@@ -2841,7 +4121,8 @@ namespace
 		CString host = (CString)pi.strProxyHost;
 		if (host.Find(L':') >= 0) host = L"[" + host + L"]";
 		CString text;
-		text.Format(L"%s %s:%d", type == PROXYTYPE_SSH ? L"SSH" : type == PROXYTYPE_SOCKS5 ? L"SOCKS5" : L"HTTP", (LPCWSTR)host, pi.nProxyPort);
+		LPCTSTR label = item.bVmess ? L"VMESS" : type == PROXYTYPE_SSH ? L"SSH" : type == PROXYTYPE_SOCKS5 ? L"SOCKS5" : L"HTTP";
+		text.Format(L"%s %s:%d", label, (LPCWSTR)host, pi.nProxyPort);
 		return text;
 	}
 }
@@ -2873,6 +4154,21 @@ void CPage1::RefreshProfileEntries()
 		}
 		else if (!valid)
 			entry.tag = (CString)pi.strProxyType; // e.g. a retired SOCKS4 profile
+		else if (item.bVmess)
+		{
+			const CString server = DescribeServer(item);
+			const int space = server.Find(L' ');
+			entry.tag = server.Left(space);
+			entry.detail = server.Mid(space + 1);
+			entry.accent = TRUE;
+		}
+		else if (item.bSubscription)
+		{
+			entry.tag = Localization::Get(L"profile.tag_subscription");
+			entry.accent = TRUE;
+			if (!item.subscription.selectedNode.empty())
+				entry.detail = VmessUi::FromUtf8(item.subscription.selectedNode);
+		}
 		else if (pi.GetProxyType() == PROXYTYPE_NOPROXY)
 			entry.tag = Localization::Get(L"profile.tag_direct");
 		else
@@ -2893,6 +4189,7 @@ void CPage1::UpdateProfileTag()
 	if (!m_cfgls.GetSafeHwnd())
 		return;
 	CString tag;
+	BOOL accent = m_chainMode;
 	if (m_chainMode)
 		tag = Localization::Get(L"profile.tag_chain");
 	else if (m_cbProxyType.GetCurSel() != CB_ERR)
@@ -2900,8 +4197,11 @@ void CPage1::UpdateProfileTag()
 		m_cbProxyType.GetLBText(m_cbProxyType.GetCurSel(), tag);
 		if (tag.CompareNoCase(L"NOPROXY") == 0)
 			tag = Localization::Get(L"profile.tag_direct");
+		else if (tag.CompareNoCase(L"VMESS") == 0 ||
+			tag.CompareNoCase(Localization::Get(L"profile.tag_subscription")) == 0)
+			accent = TRUE;
 	}
-	m_cfgls.SetFieldTag(tag, m_chainMode);
+	m_cfgls.SetFieldTag(tag, accent);
 }
 
 namespace
@@ -3168,4 +4468,1211 @@ void CPage1::OnChainRemove()
 	m_chainHops.erase(m_chainHops.begin() + selected);
 	RefreshChainView(min(selected, (int)m_chainHops.size() - 1));
 	OnProfileFieldChanged();
+}
+
+CString CPage1::GetSelectedProtocolType() const
+{
+	if (m_chainMode || !m_cbProxyType.GetSafeHwnd())
+		return CString();
+	const int idx = m_cbProxyType.GetCurSel();
+	if (idx == CB_ERR)
+		return CString();
+	CString text;
+	m_cbProxyType.GetLBText(idx, text);
+	if (text == Localization::Get(L"profile.tag_subscription"))
+		return L"SUBSCRIPTION";
+	return text;
+}
+
+void CPage1::SelectProtocolType(const CString& type)
+{
+	if (!m_cbProxyType.GetSafeHwnd())
+		return;
+	if (type.CompareNoCase(L"SUBSCRIPTION") == 0)
+	{
+		const int idx = m_cbProxyType.FindStringExact(-1, Localization::Get(L"profile.tag_subscription"));
+		m_cbProxyType.SetCurSel(idx);
+		return;
+	}
+	m_cbProxyType.SetCurSel(m_cbProxyType.FindStringExact(-1, type));
+}
+
+BOOL CPage1::IsVmessSelected() const
+{
+	return GetSelectedProtocolType().CompareNoCase(_T("VMESS")) == 0;
+}
+
+BOOL CPage1::IsSubscriptionSelected() const
+{
+	return GetSelectedProtocolType().CompareNoCase(_T("SUBSCRIPTION")) == 0;
+}
+
+BOOL CPage1::ReadAndValidateVmessFromUi(Vmess::VmessNode& outNode)
+{
+	m_vmessValidationMessage.Empty();
+	CString hostText, portText;
+	m_edit_HostName.GetWindowText(hostText);
+	m_edit_Port.GetWindowText(portText);
+	m_vmessControls.Read(hostText, portText, outNode);
+
+	Vmess::ValidationError err;
+	if (!Vmess::ValidateNode(outNode, err))
+	{
+		m_vmessValidationMessage = VmessUi::FormatValidationError(err);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+BOOL CPage1::ResolveSubscriptionTargetFromUi(Vmess::CoreTarget& outTarget, Vmess::SubscriptionNode& outNodeInfo)
+{
+	m_vmessValidationMessage.Empty();
+	outNodeInfo = Vmess::SubscriptionNode();
+
+	CString url = m_subscriptionControls.ReadUrl();
+	CString lowerUrl = url;
+	lowerUrl.MakeLower();
+	if (url.IsEmpty() || (lowerUrl.Left(7) != L"http://" && lowerUrl.Left(8) != L"https://"))
+	{
+		m_settingsValidationKey = L"sub.err_url_invalid";
+		return FALSE;
+	}
+
+	const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+	if (m_currentSubscription.refreshPending)
+	{
+		StartSubscriptionRefresh(GetCurrentProfileName(), m_currentSubscription, false);
+		m_settingsValidationKey = L"sub.refreshing";
+		return FALSE;
+	}
+	const std::wstring cachePath = Vmess::GetSubscriptionCachePath(
+		std::wstring(static_cast<LPCWSTR>(cfgDir)), m_currentSubscription.id);
+	if (cachePath.empty() || GetFileAttributesW(cachePath.c_str()) == INVALID_FILE_ATTRIBUTES)
+	{
+		m_settingsValidationKey = L"sub.err_cache_missing";
+		return FALSE;
+	}
+
+	const CString selectedNode = m_subscriptionControls.GetSelectedNodeName();
+	if (selectedNode.IsEmpty())
+	{
+		m_settingsValidationKey = L"sub.err_no_node";
+		return FALSE;
+	}
+
+	const std::string selectedUtf8 = VmessUi::ToUtf8(selectedNode);
+	for (size_t i = 0; i < m_currentSubNodes.size(); ++i)
+	{
+		if (m_currentSubNodes[i].name == selectedUtf8)
+		{
+			outNodeInfo = m_currentSubNodes[i];
+			break;
+		}
+	}
+	if (outNodeInfo.name.empty())
+		outNodeInfo.name = selectedUtf8;
+
+	const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, cachePath.c_str(), static_cast<int>(cachePath.size()), NULL, 0, NULL, NULL);
+	if (utf8Len <= 0)
+	{
+		m_settingsValidationKey = L"sub.err_cache_missing";
+		return FALSE;
+	}
+	std::string cacheUtf8(static_cast<size_t>(utf8Len), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, cachePath.c_str(), static_cast<int>(cachePath.size()), &cacheUtf8[0], utf8Len, NULL, NULL);
+
+	outTarget = Vmess::CoreTarget::FromSubscription(cacheUtf8, selectedUtf8);
+	return TRUE;
+}
+
+BOOL CPage1::EnsureCoreAndResolveProxy(
+	const CString& profileName,
+	const Vmess::CoreTarget& target,
+	LPProxyInfo outProxy,
+	BOOL showErrors,
+	BOOL notifyHotSwitch)
+{
+	if (!m_vmessCore || !outProxy)
+		return FALSE;
+
+	if (notifyHotSwitch)
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		ResetAutoLanguageRouteLocked(true);
+	}
+	const Vmess::OperationResult res = m_vmessCore->StartOrSwitch(VmessUi::ToUtf8(profileName), target);
+	m_vmessControls.SetCoreStatus(m_vmessCore->GetSnapshot());
+	LayoutSettingsPage();
+
+	if (!res.ok)
+	{
+		if (notifyHotSwitch)
+		{
+			{
+				CSingleLock lock(&m_runtimeLock, TRUE);
+				ResetAutoLanguageRouteLocked();
+			}
+			if (g_MainTab && g_MainTab->GetPage3())
+				g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+		}
+		if (showErrors)
+		{
+			CString msg;
+			const CString detail = VmessUi::FromUtf8(res.errorDetail);
+			if (res.errorCode == "vmess.err_config_test" ||
+				res.errorCode == "vmess.err_core_timeout" ||
+				res.errorCode == "sub.err_select_node")
+			{
+				msg = Localization::Format(VmessUi::FromUtf8(res.errorCode), static_cast<LPCTSTR>(detail));
+			}
+			else if (!res.errorCode.empty())
+				msg = Localization::Get(VmessUi::FromUtf8(res.errorCode));
+			else
+				msg = Localization::Get(L"vmess.err_core_start");
+			MessageBox(msg, Localization::Get(L"proxy.start_failed_title"), MB_ICONERROR);
+		}
+		return FALSE;
+	}
+
+	if (res.endpointChanged && !res.affectedProcesses.empty())
+	{
+		MessageBox(
+			VmessUi::FormatAffectedProcessesMessage(res.affectedProcesses),
+			Localization::Get(L"vmess.port_reallocated_title"),
+			MB_OK | MB_ICONWARNING);
+	}
+
+	if (notifyHotSwitch)
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		ResetAutoLanguageRouteLocked();
+	}
+	// Translate managed core target into the local authenticated SOCKS5 endpoint for ProxyLane's forwarding layer.
+	ZeroMemory(outProxy, sizeof(*outProxy));
+	outProxy->szItemName = _T("myproxy");
+	outProxy->strProxyType = _T("SOCKS5");
+	outProxy->strProxyHost = _T("127.0.0.1");
+	outProxy->nProxyPort = static_cast<INT>(res.endpoint.port);
+	outProxy->strProxyUser = VmessUi::FromUtf8(res.endpoint.user);
+	outProxy->strProxyPass = VmessUi::FromUtf8(res.endpoint.pass);
+	outProxy->reserved = PROXY_TRANSPORT_PLAIN;
+	return TRUE;
+}
+
+void CPage1::StartSubscriptionRefresh(const CString& profileName, const Vmess::SubscriptionConfig& sub, bool showErrorPopup)
+{
+	if (m_subRefreshQuery.HasPendingResult())
+		return;
+
+	Vmess::SubscriptionConfig copy = sub;
+	if (!Vmess::IsValidSubscriptionId(copy.id))
+		Vmess::GenerateRandomHex(16, copy.id);
+	m_currentSubscription.id = copy.id;
+
+	const CString cfgDirC = ConfigStorage::Directory(ConfigStorage::Path());
+	const std::wstring configDir(static_cast<LPCWSTR>(cfgDirC));
+	const std::wstring runtimeDir = configDir + L"\\core-runtime";
+	const std::wstring exePath = Vmess::ResolveDefaultCorePath();
+	const std::string profileUtf8 = VmessUi::ToUtf8(profileName);
+
+	m_subRefreshShowPopup = showErrorPopup;
+	m_subscriptionControls.UpdateStatusDisplay(m_currentSubscription, true);
+	if (m_subRefreshQuery.Request([profileUtf8, copy, configDir, runtimeDir, exePath](Vmess::SubscriptionRefreshResult& out) {
+			out = Vmess::RefreshSubscription(profileUtf8, copy.id, copy.url, configDir, runtimeDir, exePath);
+			return true;
+		}))
+	{
+		SetTimer(0x313, 100, NULL);
+	}
+	else
+	{
+		m_subscriptionControls.UpdateStatusDisplay(m_currentSubscription, false);
+	}
+}
+
+void CPage1::HandleSubscriptionRefreshComplete(const Vmess::SubscriptionRefreshResult& res)
+{
+	const CString profileName = VmessUi::FromUtf8(res.profileNameUtf8);
+	const bool viewingThisSub = IsSubscriptionSelected() &&
+		(m_currentSubscription.id == res.subscriptionId ||
+		 (!profileName.IsEmpty() && GetCurrentProfileName().CompareNoCase(profileName) == 0));
+	CfgProxyItem diskItem;
+	diskItem.strName = profileName;
+	const bool hasDiskProfile = !profileName.IsEmpty() && m_profileStore.Load(diskItem) && diskItem.bSubscription;
+	if (hasDiskProfile && diskItem.subscription.refreshPending && diskItem.subscription.url != res.urlUtf8)
+	{
+		if (viewingThisSub)
+			m_subscriptionControls.UpdateStatusDisplay(m_currentSubscription, false);
+		return;
+	}
+
+	if (res.ok)
+	{
+		Vmess::SubscriptionConfig updated = hasDiskProfile ? diskItem.subscription : m_currentSubscription;
+
+		updated.id = res.subscriptionId;
+		updated.url = res.urlUtf8;
+		updated.refreshPending = false;
+		updated.lastUpdate = res.timestamp;
+		updated.lastResult = "OK (" + std::to_string(res.nodes.size()) + ")";
+
+		const std::string prevNode = updated.selectedNode;
+		bool prevExists = false;
+		for (size_t i = 0; i < res.nodes.size(); ++i)
+		{
+			if (res.nodes[i].name == prevNode)
+			{
+				prevExists = true;
+				break;
+			}
+		}
+		bool nodeFallback = false;
+		if (!prevExists && !res.nodes.empty())
+		{
+			updated.selectedNode = res.nodes[0].name;
+			nodeFallback = !prevNode.empty();
+		}
+
+		if (hasDiskProfile)
+			m_profileStore.SaveSubscriptionData(profileName, updated);
+
+		if (viewingThisSub)
+		{
+			m_currentSubscription = updated;
+			m_currentSubNodes = res.nodes;
+			const BOOL wasLoading = m_loadingProfile;
+			m_loadingProfile = TRUE;
+			m_subscriptionControls.SetNodes(m_currentSubNodes, VmessUi::FromUtf8(updated.selectedNode));
+			m_subscriptionControls.UpdateStatusDisplay(m_currentSubscription, false);
+			m_loadingProfile = wasLoading;
+			RefreshProfileEntries();
+		}
+
+		if (nodeFallback)
+			ShowProfileNotice(Localization::Get(L"sub.node_fallback_notice"), NULL, CStatusLabel::TONE_INFO);
+		else if (viewingThisSub)
+		{
+			CString msg = Localization::Format(L"sub.refresh_ok_detail", static_cast<int>(res.nodes.size()));
+			ShowProfileNotice(msg, NULL, CStatusLabel::TONE_SUCCESS);
+		}
+
+		if (g_MainTab)
+		{
+			if (CPage3* page3 = g_MainTab->GetPage3())
+			{
+				page3->InvalidateLatencyCache(L"SUB:" + profileName);
+				page3->RefreshQuickProfileCombo();
+			}
+		}
+
+		if (m_proxyController.IsRunning() && m_runningSubscription &&
+			!profileName.IsEmpty() && m_lastRunningProfileName.CompareNoCase(profileName) == 0 &&
+			!updated.selectedNode.empty())
+		{
+			const Vmess::SubscriptionNode* selectedInfo = NULL;
+			for (size_t i = 0; i < res.nodes.size(); ++i)
+			{
+				if (res.nodes[i].name == updated.selectedNode)
+				{
+					selectedInfo = &res.nodes[i];
+					break;
+				}
+			}
+			ProxyInfo resolved;
+			if (EnsureCoreAndResolveProxy(profileName,
+					Vmess::CoreTarget::FromSubscription(res.cachePathUtf8, updated.selectedNode, true),
+					&resolved, m_subRefreshShowPopup ? TRUE : FALSE, TRUE))
+			{
+				ProxySettingsInfo curSettings;
+				{
+					CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+					resolved.dohEnabled = m_ProxyInfo.dohEnabled;
+					resolved.dohUrl = m_ProxyInfo.dohUrl;
+					resolved.dohBootstrap = m_ProxyInfo.dohBootstrap;
+					resolved.dohBlockIPv6 = m_ProxyInfo.dohBlockIPv6;
+					ResetAutoLanguageRouteLocked();
+					m_ProxyInfo = resolved;
+					curSettings = m_runtimeSettings;
+				}
+				SnapshotRunningConnectionDetails(
+					false, NULL, true, profileName, selectedInfo,
+					resolved, ProxyChain(), curSettings);
+				if (g_MainTab && g_MainTab->GetPage3())
+					g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+				if (CWnd* mainWnd = AfxGetMainWnd())
+					mainWnd->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
+			}
+		}
+	}
+	else
+	{
+		std::string errText = res.errorDetail;
+		if (errText.empty() && !res.errorCode.empty())
+			errText = VmessUi::ToUtf8(Localization::Get(VmessUi::FromUtf8(res.errorCode)));
+		const std::string shortResult = "ERR: " + (errText.size() > 64 ? errText.substr(0, 64) + "..." : errText);
+
+		if (viewingThisSub)
+		{
+			m_currentSubscription.lastUpdate = res.timestamp;
+			m_currentSubscription.lastResult = shortResult;
+			m_subscriptionControls.UpdateStatusDisplay(m_currentSubscription, false);
+		}
+		if (hasDiskProfile)
+		{
+			diskItem.subscription.lastUpdate = res.timestamp;
+			diskItem.subscription.lastResult = shortResult;
+			m_profileStore.SaveSubscriptionData(profileName, diskItem.subscription);
+		}
+
+		CString detail = VmessUi::FromUtf8(res.errorDetail);
+		CString msg = !res.errorCode.empty()
+			? (res.errorCode == "sub.err_fetch_failed" || res.errorCode == "sub.err_fetch_http" ||
+			   res.errorCode == "sub.err_parse_failed" || res.errorCode == "sub.err_validate_failed" ||
+			   res.errorCode == "sub.err_cache_write"
+				? Localization::Format(VmessUi::FromUtf8(res.errorCode), static_cast<LPCTSTR>(detail))
+				: Localization::Get(VmessUi::FromUtf8(res.errorCode)))
+			: detail;
+		if (m_subRefreshShowPopup)
+			MessageBox(msg, Localization::Get(L"sub.refresh_failed_title"), MB_ICONERROR);
+		else
+			ShowProfileNotice(Localization::Get(L"sub.refresh_failed_title"), msg, CStatusLabel::TONE_DANGER);
+	}
+}
+
+void CPage1::OnSubRefreshClicked()
+{
+	if (!IsSubscriptionSelected())
+		return;
+	CString url = m_subscriptionControls.ReadUrl();
+	CString lowerUrl = url;
+	lowerUrl.MakeLower();
+	if (url.IsEmpty() || (lowerUrl.Left(7) != L"http://" && lowerUrl.Left(8) != L"https://"))
+	{
+		MessageBox(Localization::Get(L"sub.err_url_invalid"),
+			Localization::Get(L"sub.refresh_failed_title"), MB_ICONERROR);
+		return;
+	}
+	m_currentSubscription.url = VmessUi::ToUtf8(url);
+	StartSubscriptionRefresh(GetCurrentProfileName(), m_currentSubscription, true);
+}
+
+void CPage1::OnSubNodeChanged()
+{
+	if (m_loadingProfile || !IsSubscriptionSelected())
+		return;
+	const CString selectedNode = m_subscriptionControls.GetSelectedNodeName();
+	const std::string prevNode = m_currentSubscription.selectedNode;
+	m_currentSubscription.selectedNode = VmessUi::ToUtf8(selectedNode);
+
+	const CString currentName = GetCurrentProfileName();
+	const bool isRunningThisSub =
+		m_proxyController.IsRunning() &&
+		m_runningSubscription &&
+		!m_bIsTesting &&
+		!m_profileDirty &&
+		!m_runtimeDirty &&
+		g_MainTab &&
+		!currentName.IsEmpty() &&
+		g_MainTab->GetRunningProfileName().CompareNoCase(currentName) == 0;
+
+	if (isRunningThisSub && !selectedNode.IsEmpty())
+	{
+		if (SwitchSubscriptionNode(currentName, selectedNode, FALSE))
+			return;
+		const BOOL wasLoading = m_loadingProfile;
+		m_loadingProfile = TRUE;
+		m_currentSubscription.selectedNode = prevNode;
+		m_subscriptionControls.SetNodes(m_currentSubNodes, VmessUi::FromUtf8(prevNode));
+		m_loadingProfile = wasLoading;
+		return;
+	}
+
+	OnProfileFieldChanged();
+}
+
+void CPage1::OnSubUrlChanged()
+{
+	if (m_loadingProfile || !IsSubscriptionSelected())
+		return;
+	OnProfileFieldChanged();
+}
+
+BOOL CPage1::GetSubscriptionNodesForProfile(
+	LPCTSTR profileName,
+	std::vector<Vmess::SubscriptionNode>& outNodes,
+	CString& outSelectedNode) const
+{
+	outNodes.clear();
+	outSelectedNode.Empty();
+	if (!profileName || !profileName[0])
+		return FALSE;
+
+	CfgProxyItem item;
+	item.strName = profileName;
+	if (!m_profileStore.Load(item) || !item.bSubscription)
+		return FALSE;
+
+	const bool runningHere = m_runningSubscription && m_tunCoreTargetValid && m_proxyController.IsRunning() &&
+		m_lastRunningProfileName.CompareNoCase(profileName) == 0;
+	outSelectedNode = VmessUi::FromUtf8(runningHere ? m_tunCoreTarget.subscriptionNodeName : item.subscription.selectedNode);
+	const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+	const std::wstring cachePath = Vmess::GetSubscriptionCachePath(
+		std::wstring(static_cast<LPCWSTR>(cfgDir)), item.subscription.id);
+	std::string err;
+	if (!cachePath.empty())
+		Vmess::LoadCachedSubscriptionNodes(cachePath, outNodes, err);
+	return TRUE;
+}
+
+BOOL CPage1::SwitchSubscriptionNode(LPCTSTR profileName, LPCTSTR nodeName, BOOL startIfStopped)
+{
+	if (m_tunDecision) return FALSE;
+	if (!profileName || !profileName[0] || !nodeName || !nodeName[0] || m_bIsTesting)
+		return FALSE;
+
+	CfgProxyItem item;
+	item.strName = profileName;
+	if (!m_profileStore.Load(item) || !item.bSubscription)
+		return FALSE;
+
+	const std::string prevNodeUtf8 = item.subscription.selectedNode;
+	const std::string nodeUtf8 = VmessUi::ToUtf8(CString(nodeName));
+	item.subscription.selectedNode = nodeUtf8;
+	if (!m_profileStore.SaveSubscriptionData(profileName, item.subscription))
+		return FALSE;
+
+	auto revertSelection = [&]() {
+		item.subscription.selectedNode = prevNodeUtf8;
+		m_profileStore.SaveSubscriptionData(profileName, item.subscription);
+		if (GetCurrentProfileName().CompareNoCase(profileName) == 0 && IsSubscriptionSelected())
+		{
+			const BOOL wasLoading = m_loadingProfile;
+			m_loadingProfile = TRUE;
+			m_currentSubscription.selectedNode = prevNodeUtf8;
+			m_subscriptionControls.SetNodes(m_currentSubNodes, VmessUi::FromUtf8(prevNodeUtf8));
+			m_loadingProfile = wasLoading;
+		}
+		RefreshProfileEntries();
+		if (g_MainTab)
+		{
+			if (CPage3* page3 = g_MainTab->GetPage3())
+				page3->RefreshQuickProfileCombo();
+		}
+	};
+
+	if (GetCurrentProfileName().CompareNoCase(profileName) == 0 && IsSubscriptionSelected())
+	{
+		const BOOL wasLoading = m_loadingProfile;
+		m_loadingProfile = TRUE;
+		m_currentSubscription.selectedNode = nodeUtf8;
+		m_subscriptionControls.SetNodes(m_currentSubNodes, CString(nodeName));
+		m_loadingProfile = wasLoading;
+	}
+	RefreshProfileEntries();
+
+	const BOOL running = m_proxyController.IsRunning();
+	if (running && g_MainTab && g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0)
+	{
+		const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+		const std::wstring cachePath = Vmess::GetSubscriptionCachePath(
+			std::wstring(static_cast<LPCWSTR>(cfgDir)), item.subscription.id);
+		std::vector<Vmess::SubscriptionNode> nodes;
+		std::string err;
+		if (cachePath.empty() || !Vmess::LoadCachedSubscriptionNodes(cachePath, nodes, err))
+		{
+			revertSelection();
+			MessageBox(Localization::Get(L"sub.err_cache_missing"),
+				Localization::Get(L"proxy.start_failed_title"), MB_ICONERROR);
+			return FALSE;
+		}
+		Vmess::SubscriptionNode selectedInfo;
+		for (size_t i = 0; i < nodes.size(); ++i)
+		{
+			if (nodes[i].name == nodeUtf8)
+			{
+				selectedInfo = nodes[i];
+				break;
+			}
+		}
+		if (selectedInfo.name.empty())
+			selectedInfo.name = nodeUtf8;
+
+		const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, cachePath.c_str(), static_cast<int>(cachePath.size()), NULL, 0, NULL, NULL);
+		if (utf8Len <= 0)
+		{
+			revertSelection();
+			return FALSE;
+		}
+		std::string cacheUtf8(static_cast<size_t>(utf8Len), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, cachePath.c_str(), static_cast<int>(cachePath.size()), &cacheUtf8[0], utf8Len, NULL, NULL);
+
+		ProxyInfo resolved;
+		if (!EnsureCoreAndResolveProxy(profileName,
+				Vmess::CoreTarget::FromSubscription(cacheUtf8, nodeUtf8),
+				&resolved, TRUE, TRUE))
+		{
+			revertSelection();
+			return FALSE;
+		}
+
+		ProxySettingsInfo curSettings;
+		{
+			CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+			resolved.dohEnabled = m_ProxyInfo.dohEnabled;
+			resolved.dohUrl = m_ProxyInfo.dohUrl;
+			resolved.dohBootstrap = m_ProxyInfo.dohBootstrap;
+			resolved.dohBlockIPv6 = m_ProxyInfo.dohBlockIPv6;
+			ResetAutoLanguageRouteLocked();
+			m_ProxyInfo = resolved;
+			curSettings = m_runtimeSettings;
+		}
+		m_runningVmess = FALSE;
+		m_runningSubscription = TRUE;
+		m_lastRunningProfileName = profileName;
+		SnapshotRunningConnectionDetails(
+			false, NULL, true, CString(profileName), &selectedInfo,
+			resolved, ProxyChain(), curSettings);
+		ClearProxyRuntimeFailure();
+		if (g_MainTab)
+		{
+			g_MainTab->ShowTransientStatus(
+				Localization::Format(_T("proxy.switched_profile"), nodeName),
+				CStatusLabel::TONE_SUCCESS);
+			if (CPage3* page3 = g_MainTab->GetPage3())
+			{
+				page3->OnTimezoneRouteChanged();
+				page3->RefreshQuickProfileCombo();
+			}
+		}
+		if (CWnd* mainWnd = AfxGetMainWnd())
+			mainWnd->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
+		return TRUE;
+	}
+
+	if (running)
+		return SwitchToSavedProfile(profileName, TRUE, FALSE);
+
+	if (startIfStopped)
+		return SwitchToSavedProfile(profileName, TRUE, TRUE);
+
+	if (GetCurrentProfileName().CompareNoCase(profileName) != 0)
+		return SwitchToSavedProfile(profileName, FALSE, FALSE);
+
+	if (g_MainTab)
+		g_MainTab->RefreshSidebarStatus();
+	if (CWnd* mainWnd = AfxGetMainWnd())
+		mainWnd->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
+	return TRUE;
+}
+
+void CPage1::OnVmessImportUri()
+{
+	CString clip;
+	if (!VmessUi::ReadClipboardUnicodeText(m_hWnd, clip))
+	{
+		MessageBox(Localization::Get(L"vmess.import_clipboard_empty"),
+			Localization::Get(L"vmess.import_title"), MB_OK | MB_ICONINFORMATION);
+		return;
+	}
+
+	Vmess::VmessNode parsed;
+	Vmess::ValidationError err;
+	if (!Vmess::ParseVmessUri(VmessUi::ToUtf8(clip), parsed, err))
+	{
+		MessageBox(VmessUi::FormatValidationError(err),
+			Localization::Get(L"vmess.import_title"), MB_OK | MB_ICONERROR);
+		return;
+	}
+
+	const BOOL wasLoading = m_loadingProfile;
+	m_loadingProfile = TRUE;
+	SelectProtocolType(_T("VMESS"));
+	m_edit_HostName.SetWindowText(VmessUi::FromUtf8(parsed.address));
+	CString portStr;
+	portStr.Format(_T("%u"), static_cast<unsigned>(parsed.port));
+	m_edit_Port.SetWindowText(portStr);
+	m_vmessControls.Load(&parsed);
+	if (!parsed.remark.empty())
+	{
+		CString curName = GetCurrentProfileName();
+		if (curName.IsEmpty() || curName == _T("proxy") ||
+			curName.Find(Localization::Get(L"profile.new_name")) == 0)
+		{
+			CString candidate = VmessUi::FromUtf8(parsed.remark);
+			candidate.Trim();
+			if (ProfileIniSection::IsValidName(candidate))
+			{
+				m_cfgls.SetCurSel(-1);
+				m_cfgls.SetWindowText(candidate);
+				m_draftProfileName = candidate;
+			}
+		}
+	}
+	m_loadingProfile = wasLoading;
+
+	OnProfileFieldChanged();
+	LayoutSettingsPage();
+	ShowProfileNotice(Localization::Get(L"vmess.import_success"), NULL, CStatusLabel::TONE_SUCCESS);
+}
+
+void CPage1::OnVmessViewLog()
+{
+	if (!m_vmessCore)
+		return;
+	const Vmess::CoreStatusSnapshot snap = m_vmessCore->GetSnapshot();
+	CStatusLabel::Tone tone = CStatusLabel::TONE_NEUTRAL;
+	const CString summary = VmessUi::FormatCoreStateLabel(snap, tone);
+	const CString logText = VmessUi::FromUtf8(m_vmessCore->RecentLog());
+	CVmessLogDialog dlg(summary, logText, this);
+	dlg.DoModal();
+}
+
+void CPage1::OnVmessStopCore()
+{
+	if (!m_vmessCore)
+		return;
+	m_vmessCore->Stop();
+	m_vmessControls.SetCoreStatus(m_vmessCore->GetSnapshot());
+	if ((m_runningVmess || m_runningSubscription) && m_proxyController.IsRunning())
+		StopProxy();
+	LayoutSettingsPage();
+}
+
+void CPage1::OnVmessFieldChanged()
+{
+	if (m_loadingProfile)
+		return;
+	OnProfileFieldChanged();
+}
+
+void CPage1::OnVmessLayoutChanged()
+{
+	if (m_loadingProfile)
+		return;
+	OnProfileFieldChanged();
+	LayoutSettingsPage();
+}
+
+LRESULT CPage1::OnVmessCoreStateChanged(WPARAM, LPARAM)
+{
+	if (!m_vmessCore)
+		return 0;
+	const Vmess::CoreStatusSnapshot snap = m_vmessCore->GetSnapshot();
+	const bool wasActive = m_vmessControls.IsCoreActive();
+	m_vmessControls.SetCoreStatus(snap);
+	if (wasActive != m_vmessControls.IsCoreActive())
+		LayoutSettingsPage();
+	if (g_MainTab)
+		g_MainTab->RefreshSidebarStatus();
+	if (CWnd* mainWnd = AfxGetMainWnd())
+		mainWnd->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
+	return 0;
+}
+
+BOOL CPage1::IsVmessCoreBlockingLaunch(CString* reason) const
+{
+	if (!m_runningVmess && !m_runningSubscription)
+		return FALSE;
+	if (m_vmessCore && m_vmessCore->IsReady())
+		return FALSE;
+	if (reason)
+		*reason = Localization::Get(L"vmess.launch_blocked");
+	return TRUE;
+}
+
+void CPage1::RecordVmessLaunchedProcess(DWORD pid, ULONGLONG createTime, LPCTSTR name)
+{
+	if ((!m_runningVmess && !m_runningSubscription) || !m_vmessCore || pid == 0)
+		return;
+	m_vmessCore->RecordLaunchedProcess(pid, createTime, name ? std::wstring(name) : std::wstring());
+}
+
+void CPage1::RestoreLastSessionState()
+{
+	if (!IsProxyRunning() && g_ini.GetInt(L"options", L"LastProxyRunning", 0) == 1)
+		StartProxy(TRUE);
+}
+
+bool CPage1::CanAutomaticallyProbeLatency() const
+{
+	if (m_tunDecision) return false;
+	if (IsProxyRunning()) return true;
+	TunConflict::ActiveAdapter adapter;
+	return !TunConflict::Read(adapter) || adapter.id.IsEmpty();
+}
+
+bool CPage1::ConfirmTunStart(bool monitored, TunConflict::ActiveAdapter& adapter)
+{
+	if (!monitored) return true;
+	if (!TunConflict::Read(adapter) || adapter.id.IsEmpty()) return true;
+	const bool nonInteractive = theApp.GetAutomationOptions().enabled != FALSE;
+	m_tunDecision = true;
+	g_MainTab->GetPage3()->CancelLatencyProbe();
+	const bool accepted = nonInteractive ||
+		static_cast<CProxyLaneDlg*>(g_MainTab->GetParent())->ConfirmTunConflict(adapter.name, false);
+	m_tunDecision = false;
+	g_MainTab->AddLogText(0, accepted
+		? (nonInteractive ? L"Third-party TUN detected; automation is starting the proxy.\r\n"
+			: L"User accepted the third-party TUN warning and started the proxy.\r\n")
+		: L"Third-party TUN detected; proxy startup cancelled.\r\n");
+	return accepted;
+}
+
+void CPage1::UpdateTunWatch(bool enabled, const TunConflict::ActiveAdapter& adapter)
+{
+	const bool starting = enabled && !m_tunWatching;
+	m_tunWatching = enabled;
+	m_tunAcknowledged = enabled ? adapter : TunConflict::ActiveAdapter();
+	if (!enabled)
+	{
+		KillTimer(TunConflict::DebounceTimer);
+		m_tunWatcher.Stop();
+	}
+	if (starting)
+	{
+		{
+			CSingleLock lock(&m_runtimeLock, TRUE);
+			m_tunFakeIpNotified = false;
+		}
+		if (m_tunWatcher.Start(m_hWnd))
+			SetTimer(TunConflict::DebounceTimer, 500, nullptr);
+	}
+	if (g_MainTab && g_MainTab->GetSafeHwnd())
+		static_cast<CProxyLaneDlg*>(g_MainTab->GetParent())->ShowTunWarning(m_tunAcknowledged.name);
+}
+
+LRESULT CPage1::OnTunRouteChanged(WPARAM generation, LPARAM fromFakeIp)
+{
+	if (!m_tunWatching || !IsProxyRunning() || m_tunDecision ||
+		(!fromFakeIp && !m_tunWatcher.Accept(generation))) return 0;
+	if (fromFakeIp)
+		g_MainTab->AddLogText(0, L"Fake-IP route observed; checking for third-party TUN.\r\n");
+	KillTimer(TunConflict::DebounceTimer);
+	SetTimer(TunConflict::DebounceTimer, 500, nullptr);
+	return 0;
+}
+
+void CPage1::CheckRunningTun()
+{
+	if (!m_tunWatching || !IsProxyRunning() || m_tunDecision) return;
+	TunConflict::ActiveAdapter adapter;
+	const bool valid = TunConflict::Read(adapter);
+	const auto action = TunConflict::Observe(true, m_tunAcknowledged.id, valid, adapter.id);
+	if (action == TunConflict::Action::None) return;
+
+	const CString profile = g_MainTab->GetRunningProfileName();
+	const bool vmess = !!m_runningVmess, subscription = !!m_runningSubscription;
+	const bool managed = vmess || subscription;
+	if (action == TunConflict::Action::Recover)
+	{
+		UpdateTunWatch(true);
+		g_MainTab->AddLogText(0, L"TUN mode disabled; recovering active proxy node.\r\n");
+		if (managed && m_tunCoreTargetValid)
+		{
+			auto target = m_tunCoreTarget;
+			target.recoverConnections = true;
+			const HWND owner = m_hWnd;
+			const UINT_PTR generation = ++m_tunRecoveryGeneration;
+			{
+				CSingleLock lock(&m_runtimeLock, TRUE);
+				ResetAutoLanguageRouteLocked(true);
+			}
+			m_vmessCore->StartOrSwitchAsync(VmessUi::ToUtf8(profile), target,
+				[owner, generation](const Vmess::OperationResult& result) {
+					::PostMessage(owner, WM_APP + 318, generation, result.ok);
+				});
+		}
+		else
+			OnTunRecovered(++m_tunRecoveryGeneration, !managed);
+		return;
+	}
+
+	ProxyTimezonePayload timezone = {};
+	GetProxyTimezoneInfo(&timezone);
+	const auto target = m_tunCoreTarget;
+	const bool canRestore = !managed || m_tunCoreTargetValid;
+	const BOOL runtimeWasDirty = m_runtimeDirty;
+	m_tunDecision = true;
+	if (!StopProxy())
+	{
+		m_tunDecision = false;
+		g_MainTab->ShowTransientStatus(Localization::Get(L"tun.stop_failed"), CStatusLabel::TONE_DANGER);
+		g_MainTab->AddLogText(0, L"Third-party TUN detected; proxy stop failed.\r\n");
+		return;
+	}
+	g_MainTab->AddLogText(0, Localization::Format(L"Detected active TUN (%s); proxy stopped pending user decision.\r\n",
+		static_cast<LPCTSTR>(adapter.name)));
+	g_MainTab->GetPage3()->CancelLatencyProbe();
+	const bool restart = !theApp.GetAutomationOptions().enabled &&
+		static_cast<CProxyLaneDlg*>(g_MainTab->GetParent())->ConfirmTunConflict(adapter.name, true);
+	if (restart)
+	{
+		Vmess::OperationResult result;
+		if (managed && canRestore)
+			result = m_vmessCore->StartOrSwitch(VmessUi::ToUtf8(profile), target);
+		bool started = false;
+		if (canRestore && (!managed || result.ok))
+		{
+			{
+				CSingleLock lock(&m_runtimeLock, TRUE);
+				m_runtimeTimezone = timezone;
+			}
+			TunConflict::ActiveAdapter currentAdapter;
+			if (!TunConflict::Read(currentAdapter) ||
+				(!currentAdapter.id.IsEmpty() && currentAdapter.id != adapter.id)) currentAdapter = adapter;
+			started = RestartTunTransport(profile, currentAdapter, vmess, subscription, managed ? &result.endpoint : nullptr);
+		}
+		if (started) m_runtimeDirty = runtimeWasDirty;
+		if (!started)
+			g_MainTab->ShowTransientStatus(Localization::Get(L"tun.recovery_failed"), CStatusLabel::TONE_DANGER);
+	}
+	m_tunDecision = false;
+}
+
+LRESULT CPage1::OnTunRecovered(WPARAM generation, LPARAM succeeded)
+{
+	if (generation != m_tunRecoveryGeneration || !IsProxyRunning() || !m_tunWatching ||
+		!m_tunAcknowledged.id.IsEmpty()) return 0;
+
+	const bool managed = m_runningVmess || m_runningSubscription;
+	Vmess::SessionEndpoint endpoint;
+	if (managed)
+		endpoint = m_vmessCore->GetSnapshot().endpoint;
+	const bool recovered = RestartTunTransport(g_MainTab->GetRunningProfileName(), {},
+		!!m_runningVmess, !!m_runningSubscription, succeeded && managed ? &endpoint : nullptr);
+	g_MainTab->ShowTransientStatus(Localization::Get(recovered && succeeded ? L"tun.recovered" : L"tun.recovery_failed"),
+		recovered && succeeded ? CStatusLabel::TONE_SUCCESS : CStatusLabel::TONE_DANGER);
+	return 0;
+}
+
+bool CPage1::RestartTunTransport(const CString& profile, const TunConflict::ActiveAdapter& adapter, bool vmess,
+	bool subscription, const Vmess::SessionEndpoint* endpoint)
+{
+	// Stop the event thread first. Its shutdown closes PRC connections and
+	// clears DoH and SSH state before a fresh listener accepts connections.
+	if (!m_proxyController.Stop())
+	{
+		{
+			CSingleLock lock(&m_runtimeLock, TRUE);
+			ResetAutoLanguageRouteLocked();
+		}
+		g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+		return false;
+	}
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		ResetAutoLanguageRouteLocked();
+		if (endpoint && endpoint->IsValid())
+		{
+			m_ProxyInfo.nProxyPort = endpoint->port;
+			m_ProxyInfo.strProxyUser = VmessUi::FromUtf8(endpoint->user);
+			m_ProxyInfo.strProxyPass = VmessUi::FromUtf8(endpoint->pass);
+		}
+		m_runtimeSettingsValid = TRUE;
+	}
+	if (!m_proxyController.Start(this, g_MainTab->GetPage2(), g_MainTab->GetPage3()))
+	{
+		if ((vmess || subscription) && m_vmessCore) m_vmessCore->Stop();
+		{
+			CSingleLock lock(&m_runtimeLock, TRUE);
+			m_runtimeSettingsValid = FALSE;
+		}
+		m_runningVmess = m_runningSubscription = FALSE;
+		UpdateTunWatch(false);
+		g_MainTab->SetRunningProfile(nullptr, FALSE);
+		g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+		g_MainTab->GetPage4()->UpdateMonitorStatus();
+		UpdateProxyStateUi();
+		return false;
+	}
+	m_runningVmess = vmess;
+	m_runningSubscription = subscription;
+	g_MainTab->SetRunningProfile(profile, TRUE);
+	ClearProxyRuntimeFailure();
+	// Re-register after recycling the listener and recheck the latest snapshot.
+	UpdateTunWatch(false);
+	UpdateTunWatch(true, adapter);
+	g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+	g_MainTab->GetPage4()->UpdateMonitorStatus();
+	UpdateProxyStateUi();
+	UpdateProxyTestStatus();
+	return true;
+}
+
+void CPage1::SnapshotRunningConnectionDetails(
+	bool isVmess,
+	const Vmess::VmessNode* vmessNode,
+	bool isSubscription,
+	const CString& subName,
+	const Vmess::SubscriptionNode* subNode,
+	const ProxyInfo& proxyInfo,
+	const ProxyChain& chain,
+	const ProxySettingsInfo& settings)
+{
+	++m_tunRecoveryGeneration;
+	m_tunCoreTargetValid = (isVmess || isSubscription) && m_vmessCore &&
+		m_vmessCore->CopyActiveTarget(VmessUi::ToUtf8(subName), m_tunCoreTarget);
+	m_timezoneCoreRouteRevision.Empty();
+	if (isSubscription || (isVmess && vmessNode))
+	{
+		std::string digest;
+		CString selected;
+		if (isSubscription)
+		{
+			std::string cachePath, secret;
+			uint16_t port = 0;
+			if (m_vmessCore && m_vmessCore->TryGetActiveSubscriptionController(cachePath, port, secret))
+				Vmess::ComputeFileSha256Hex(static_cast<LPCWSTR>(VmessUi::FromUtf8(cachePath)), digest);
+			if (subNode) selected = VmessUi::FromUtf8(subNode->name);
+		}
+		else
+		{
+			const auto node = Vmess::SerializeNodeJson(*vmessNode);
+			Vmess::ComputeBufferSha256Hex(node.data(), node.size(), digest);
+		}
+		if (digest.empty()) Vmess::GenerateRandomHex(16, digest);
+		if (!digest.empty())
+			m_timezoneCoreRouteRevision = (isSubscription ? CString(L"subscription:") : CString(L"vmess:")) +
+				VmessUi::FromUtf8(digest) + L":" + selected;
+	}
+
+	m_lastRunningSubName.Empty();
+	m_lastRunningSubNodeName.Empty();
+	m_lastRunningSubNodeType.Empty();
+	m_lastRunningMethod.Empty();
+	m_lastRunningEndpoint.Empty();
+	m_lastRunningRouting.Empty();
+	m_lastRunningIsChain = false;
+
+	if (isSubscription && subNode)
+	{
+		m_lastRunningSubName = subName;
+		m_lastRunningSubNodeName = VmessUi::FromUtf8(subNode->name);
+		CString nodeType = VmessUi::FromUtf8(subNode->type);
+		nodeType.MakeUpper();
+		m_lastRunningSubNodeType = nodeType;
+		m_lastRunningMethod = nodeType.IsEmpty() ? Localization::Get(L"profile.tag_subscription") : nodeType;
+		CString host = VmessUi::FromUtf8(subNode->server);
+		if (host.Find(L':') >= 0 && host.Left(1) != L"[")
+			host = L"[" + host + L"]";
+		if (!host.IsEmpty() && subNode->port > 0)
+			m_lastRunningEndpoint.Format(L"%s:%u", static_cast<LPCTSTR>(host), static_cast<unsigned>(subNode->port));
+	}
+	else if (isVmess && vmessNode)
+	{
+		CString net = VmessUi::FromUtf8(vmessNode->network);
+		net.MakeUpper();
+		if (net.IsEmpty())
+			net = L"TCP";
+		m_lastRunningMethod = vmessNode->tls
+			? (L"VMESS (" + net + L" + TLS)")
+			: (L"VMESS (" + net + L")");
+		CString host = VmessUi::FromUtf8(vmessNode->address);
+		if (host.Find(L':') >= 0 && host.Left(1) != L"[")
+			host = L"[" + host + L"]";
+		m_lastRunningEndpoint.Format(L"%s:%u", static_cast<LPCTSTR>(host), static_cast<unsigned>(vmessNode->port));
+	}
+	else if (chain.size() > 1)
+	{
+		m_lastRunningIsChain = true;
+		m_lastRunningMethod = Localization::Format(L"badge.detail_method_chain", static_cast<int>(chain.size()));
+		CString route;
+		for (size_t i = 0; i < m_chainHops.size(); ++i)
+			route += (route.IsEmpty() ? L"" : L" \x2192 ") + m_chainHops[i];
+		m_lastRunningEndpoint = route;
+	}
+	else
+	{
+		CString type(proxyInfo.strProxyType.szbuf);
+		if (type.CompareNoCase(L"NOPROXY") == 0)
+		{
+			m_lastRunningMethod = Localization::Get(L"profile.tag_direct");
+		}
+		else
+		{
+			m_lastRunningMethod = type;
+			if (proxyInfo.reserved == PROXY_TRANSPORT_GONC_TLS_PSK)
+				m_lastRunningMethod += L" + TLS-PSK";
+			CString host(proxyInfo.strProxyHost.szbuf);
+			host.Trim();
+			if (host.Find(L':') >= 0 && host.Left(1) != L"[")
+				host = L"[" + host + L"]";
+			if (!host.IsEmpty() && proxyInfo.nProxyPort > 0)
+				m_lastRunningEndpoint.Format(L"%s:%d", static_cast<LPCTSTR>(host), proxyInfo.nProxyPort);
+		}
+	}
+
+	CString protoFlow;
+	if (settings.bHookTCP && settings.bHookUDP)
+		protoFlow = L"TCP + UDP";
+	else if (settings.bHookTCP)
+		protoFlow = L"TCP";
+	else if (settings.bHookUDP)
+		protoFlow = L"UDP";
+
+	CString dnsMode;
+	if (settings.nDNSOption == PSI_DNSOPT_DOH)
+		dnsMode = L"DoH";
+	else if (settings.nDNSOption == PSI_DNSOPT_LOCAL)
+		dnsMode = Localization::Get(L"badge.detail_dns_local");
+	else
+		dnsMode = Localization::Get(L"badge.detail_dns_remote");
+
+	if (!protoFlow.IsEmpty())
+		m_lastRunningRouting = protoFlow + L" \x00b7 DNS: " + dnsMode;
+	else
+		m_lastRunningRouting = L"DNS: " + dnsMode;
+}
+
+void CPage1::ReportProxyRuntimeFailure(bool connectingProxy, bool isTcp, DWORD error)
+{
+	// Ignore non-fatal UDP request failures (e.g. SOCKS5 servers without UDP ASSOCIATE)
+	// unless the proxy handshake itself failed.
+	if (!connectingProxy && !isTcp)
+		return;
+	const DWORD now = GetTickCount();
+	m_lastProxyFailureTick.store(now ? now : 1, std::memory_order_relaxed);
+	const int count = m_consecutiveProxyFailures.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (connectingProxy || error == WSAETIMEDOUT || count >= 3)
+		m_lastProxyFailureSevere.store(true, std::memory_order_relaxed);
+}
+
+void CPage1::ReportProxyRuntimeTrafficFlow()
+{
+	const DWORD failTick = m_lastProxyFailureTick.load(std::memory_order_relaxed);
+	if (failTick != 0 && (GetTickCount() - failTick) >= 1500)
+		ClearProxyRuntimeFailure();
+}
+
+void CPage1::ClearProxyRuntimeFailure()
+{
+	m_lastProxyFailureTick.store(0, std::memory_order_relaxed);
+	m_consecutiveProxyFailures.store(0, std::memory_order_relaxed);
+	m_lastProxyFailureSevere.store(false, std::memory_order_relaxed);
+}
+
+CProxyBadgeOverlay::BadgeState CPage1::GetProxyBadgeState()
+{
+	CProxyBadgeOverlay::BadgeState state;
+	auto appendDetailLines = [&](CString& detail, const CString& speedSuffix) {
+		if (!m_lastRunningSubName.IsEmpty())
+			detail += L"\n" + Localization::Format(L"badge.detail_subscription", static_cast<LPCTSTR>(m_lastRunningSubName));
+		if (!m_lastRunningMethod.IsEmpty())
+			detail += L"\n" + Localization::Format(L"badge.detail_method", static_cast<LPCTSTR>(m_lastRunningMethod));
+		if (!m_lastRunningEndpoint.IsEmpty())
+			detail += L"\n" + Localization::Format(
+				m_lastRunningIsChain ? L"badge.detail_route" : L"badge.detail_server",
+				static_cast<LPCTSTR>(m_lastRunningEndpoint));
+		if (!m_lastRunningRouting.IsEmpty())
+			detail += L"\n" + Localization::Format(L"badge.detail_routing", static_cast<LPCTSTR>(m_lastRunningRouting));
+		if (!speedSuffix.IsEmpty())
+			detail += L"\n" + Localization::Format(L"badge.detail_speed", static_cast<LPCTSTR>(speedSuffix));
+	};
+
+	if (!m_proxyController.IsRunning())
+	{
+		// Keep showing a muted "Stopped" badge on windows that were launched via ProxyLane.
+		state.active = true;
+		state.tone = CProxyBadgeOverlay::TONE_STOPPED;
+		CString name = m_runningSubscription && !m_lastRunningSubNodeName.IsEmpty()
+			? m_lastRunningSubNodeName
+			: (!m_lastRunningProfileName.IsEmpty() ? m_lastRunningProfileName : GetCurrentProfileName());
+		state.text = name.IsEmpty()
+			? Localization::Get(L"badge.stopped_plain")
+			: Localization::Format(L"badge.stopped", static_cast<LPCTSTR>(name));
+		state.detailText = state.text;
+		appendDetailLines(state.detailText, CString());
+		return state;
+	}
+
+	CString profileName = g_MainTab ? g_MainTab->GetRunningProfileName() : GetCurrentProfileName();
+	if (profileName.IsEmpty())
+		profileName = L"Proxy";
+	CString displayName = (m_runningSubscription && !m_lastRunningSubNodeName.IsEmpty())
+		? m_lastRunningSubNodeName
+		: profileName;
+
+	CString protocol;
+	if (m_runningVmess || m_runningSubscription)
+	{
+		protocol = m_runningSubscription
+			? (!m_lastRunningSubNodeType.IsEmpty() ? m_lastRunningSubNodeType : Localization::Get(L"profile.tag_subscription"))
+			: CString(L"VMESS");
+		state.active = true;
+		const Vmess::CoreStatusSnapshot snap = m_vmessCore ? m_vmessCore->GetSnapshot() : Vmess::CoreStatusSnapshot();
+		if (snap.state == Vmess::CoreState::Starting || snap.state == Vmess::CoreState::Restarting)
+		{
+			state.tone = CProxyBadgeOverlay::TONE_WARNING;
+			state.text = Localization::Format(L"badge.restarting", static_cast<LPCTSTR>(displayName));
+			state.detailText = state.text;
+			appendDetailLines(state.detailText, CString());
+			return state;
+		}
+		if (snap.state != Vmess::CoreState::Ready)
+		{
+			state.tone = CProxyBadgeOverlay::TONE_ERROR;
+			state.text = Localization::Format(L"badge.error", static_cast<LPCTSTR>(displayName));
+			state.detailText = state.text;
+			appendDetailLines(state.detailText, CString());
+			return state;
+		}
+	}
+	else
+	{
+		CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+		if (!m_runtimeSettingsValid)
+			return state;
+		if (m_runtimeChain.size() > 1)
+			protocol = Localization::Get(L"profile.tag_chain");
+		else
+		{
+			protocol = (CString)m_ProxyInfo.strProxyType;
+			if (protocol.CompareNoCase(L"NOPROXY") == 0)
+				protocol = Localization::Get(L"profile.tag_direct");
+		}
+	}
+
+	const std::wstring dedupLabel = ProxyBadgeGeometry::BuildProfileLabel(
+		static_cast<LPCWSTR>(displayName), static_cast<LPCWSTR>(protocol));
+	const CString label(dedupLabel.c_str());
+
+	state.active = true;
+	const DWORD failTick = m_lastProxyFailureTick.load(std::memory_order_relaxed);
+	const bool recentFailure = (failTick != 0 && (GetTickCount() - failTick) < 15000);
+	CString headerLine;
+	if (recentFailure)
+	{
+		const bool severe = m_lastProxyFailureSevere.load(std::memory_order_relaxed);
+		state.tone = severe ? CProxyBadgeOverlay::TONE_ERROR : CProxyBadgeOverlay::TONE_WARNING;
+		state.text = Localization::Format(
+			severe ? L"badge.proxy_error" : L"badge.proxy_issue",
+			static_cast<LPCTSTR>(label));
+		headerLine = state.text;
+	}
+	else
+	{
+		state.tone = CProxyBadgeOverlay::TONE_ACTIVE;
+		state.text = label;
+		headerLine = Localization::Format(L"badge.detail_active", static_cast<LPCTSTR>(displayName));
+	}
+
+	CString speedText;
+	if (g_MainTab)
+	{
+		double uploadRate = 0.0, downloadRate = 0.0;
+		g_MainTab->GetLastTrafficRates(uploadRate, downloadRate);
+		const std::wstring speedSuffix = ProxyBadgeGeometry::FormatCompactRateSuffix(uploadRate, downloadRate);
+		if (!speedSuffix.empty())
+			speedText = CString(speedSuffix.c_str());
+	}
+
+	if ((state.tone == CProxyBadgeOverlay::TONE_ACTIVE || state.tone == CProxyBadgeOverlay::TONE_WARNING) &&
+		!speedText.IsEmpty() && g_ini.GetInt(_T("options"), _T("ShowProxyBadgeSpeed"), 1) != 0)
+	{
+		state.text += L" \x00b7 " + speedText;
+	}
+
+	state.detailText = headerLine;
+	appendDetailLines(state.detailText, speedText);
+	return state;
 }

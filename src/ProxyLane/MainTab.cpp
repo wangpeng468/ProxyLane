@@ -322,9 +322,9 @@ void CMainTab::PositionWnd()
 		const int availableWidth = max(0, content.Width() - statusMargin * 2);
 		const int statusWidth = min(preferredWidth, availableWidth);
 		CRect statusRect(
-			content.right - statusMargin - statusWidth,
+			content.left + statusMargin,
 			content.top + statusMargin,
-			content.right - statusMargin,
+			content.left + statusMargin + statusWidth,
 			content.top + statusMargin + statusHeight);
 		ClientToScreen(&statusRect);
 		m_transientStatus.GetParent()->ScreenToClient(&statusRect);
@@ -468,6 +468,8 @@ void CMainTab::SetRunningProfile(LPCTSTR profileName, BOOL running)
 		{
 			KillTimer(kTrafficRateTimer);
 			m_trafficSampler.Reset(0, 0, 0);
+			m_lastUploadRate = 0.0;
+			m_lastDownloadRate = 0.0;
 		}
 
 		PositionWnd();
@@ -510,6 +512,10 @@ void CMainTab::UpdateTrafficRates(BOOL reset)
 		m_trafficSampler.Reset(upload, download, now);
 	else
 		m_trafficSampler.Sample(upload, download, now, uploadRate, downloadRate);
+	m_lastUploadRate = uploadRate;
+	m_lastDownloadRate = downloadRate;
+	if (uploadRate >= 1.0 || downloadRate >= 1.0)
+		m_page1.ReportProxyRuntimeTrafficFlow();
 	m_sidebarStatus.SetTrafficRates(FormatTrafficRate(uploadRate), FormatTrafficRate(downloadRate));
 }
 

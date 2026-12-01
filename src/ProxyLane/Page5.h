@@ -25,6 +25,10 @@ protected:
  CStatic m_storageMode, m_storagePath, m_transferTitle, m_transferInfo;
  CStatic m_downloadLabel;
  CLinkCtrl m_downloadLink, m_updateInfo;
+ CToggleButton m_badgeToggle, m_badgeSpeedToggle, m_systemProxyToggle;
+ afx_msg void OnBadgeToggle();
+ afx_msg void OnBadgeSpeedToggle();
+	afx_msg void OnSystemProxyToggle();
  AsyncSnapshot<CString> m_updateQuery;
  bool m_updateFound = false, m_updateFailed = false, m_layout = false;
  int m_scroll = 0;

@@ -61,12 +61,30 @@ if ($Architecture -eq 'ARM64') {
     $archivePlatform = 'Windows'
 }
 
+# Include mihomo core sidecar files when prepared under bin\core (or ARM64 binary directory\core).
+$mihomoCoreDir = Join-Path $binaryDirectory 'core'
+$mihomoExe = Join-Path $mihomoCoreDir 'mihomo.exe'
+if (Test-Path -LiteralPath $mihomoExe -PathType Leaf) {
+    $mihomoMachine = if ($Architecture -eq 'ARM64') { 0xaa64 } else { 0x8664 }
+    $packageFiles += @{ Source = $mihomoExe; Entry = 'core/mihomo.exe'; Versioned = $false; Machine = $mihomoMachine }
+    $mihomoSha = Join-Path $mihomoCoreDir 'mihomo.exe.sha256'
+    if (Test-Path -LiteralPath $mihomoSha -PathType Leaf) {
+        $packageFiles += @{ Source = $mihomoSha; Entry = 'core/mihomo.exe.sha256'; Versioned = $false }
+    }
+    $mihomoLicense = Join-Path $mihomoCoreDir 'LICENSE'
+    if (Test-Path -LiteralPath $mihomoLicense -PathType Leaf) {
+        $packageFiles += @{ Source = $mihomoLicense; Entry = 'core/LICENSE'; Versioned = $false }
+    }
+}
+
 $projectLicense = Join-Path $repositoryRoot 'LICENSE'
 $thirdPartyLicenses = @(
     @{ Name = 'OpenSSL'; Source = (Join-Path $repositoryRoot 'third_party\openssl\LICENSE.txt') },
     @{ Name = 'libssh2'; Source = (Join-Path $repositoryRoot 'third_party\libssh2\COPYING') },
     @{ Name = 'Microsoft Detours'; Source = (Join-Path $repositoryRoot 'third_party\detours\LICENSE.md') },
     @{ Name = 'nlohmann/json'; Source = (Join-Path $repositoryRoot 'third_party\nlohmann\LICENSE.MIT') },
+    @{ Name = 'Unicode CLDR'; Source = (Join-Path $repositoryRoot 'third_party\unicode-cldr\LICENSE.txt') },
+    @{ Name = 'libyaml'; Source = (Join-Path $repositoryRoot 'third_party\libyaml\License') },
     @{ Name = 'TLS trust notices'; Source = (Join-Path $repositoryRoot 'third_party\tls-trust\NOTICE.txt') },
     @{ Name = 'webpki-root-certs'; Source = (Join-Path $repositoryRoot 'third_party\tls-trust\LICENSE-webpki-root-certs.txt') },
     @{ Name = 'rustls-platform-verifier'; Source = (Join-Path $repositoryRoot 'third_party\tls-trust\LICENSE-rustls-platform-verifier.txt') },

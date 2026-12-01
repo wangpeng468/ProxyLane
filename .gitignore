@@ -1,5 +1,7 @@
 bin/
 build/
+core/
+/tests/
 tests/obj/
 tests/tools/MitigationAttributeProbe/obj/
 tests/tools/ApplicationCatalogProbe/obj/

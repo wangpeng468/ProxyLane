@@ -10,7 +10,10 @@
 #include "ExitCleanupDialog.h"
 #include "ProcessActions.h"
 #include "ApplicationCatalogCache.h"
+#include "IniFile.h"
+#include "vmess/VmessUiHelpers.h"
 #include <afxole.h>
+#include <memory>
 #include <propkey.h>
 #include <propsys.h>
 
@@ -566,7 +569,14 @@ void CProxyLaneDlg::DoDataExchange(CDataExchange* pDX)
 	CDialog::DoDataExchange(pDX);
 }
 
+namespace
+{
+constexpr UINT TunWarningId = 0x2480, TunStopId = 0x2481, TunIgnoreId = 0x2482;
+}
+
 BEGIN_MESSAGE_MAP(CProxyLaneDlg, CModernDialog)
+	ON_BN_CLICKED(TunStopId, OnTunStop)
+	ON_BN_CLICKED(TunIgnoreId, OnTunIgnore)
 	ON_WM_SYSCOMMAND()
 	ON_WM_PAINT()
 	ON_WM_QUERYDRAGICON()
@@ -641,6 +651,18 @@ BOOL CProxyLaneDlg::OnInitDialog()
 		EndDialog(IDCANCEL);
 		return FALSE;
 	}
+
+	UiTheme::CreateUiFont(m_tunFont, m_hWnd, 9, FW_NORMAL);
+	m_tunWarning.Create(L"", WS_CHILD | SS_OWNERDRAW, CRect(), this, TunWarningId);
+	m_tunWarning.SetFont(&m_tunFont);
+	m_tunStop.Create(Localization::Get(L"tun.stop"), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+		CRect(), this, TunStopId);
+	m_tunIgnore.Create(Localization::Get(L"tun.ignore"), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+		CRect(), this, TunIgnoreId);
+	m_tunStop.SetFont(&m_tunFont);
+	m_tunIgnore.SetFont(&m_tunFont);
+	m_tunStop.SetVisualStyle(CModernButton::STYLE_SECONDARY);
+	m_tunIgnore.SetVisualStyle(CModernButton::STYLE_GHOST);
 
 	m_adminDropOverlay = new CAdminDropOverlay();
 	if (!m_adminDropOverlay->CreateOverlay(this))
@@ -719,7 +741,27 @@ BOOL CProxyLaneDlg::OnInitDialog()
 		PostMessage(WM_PRELOAD_APPLICATIONS);
 		// Also acknowledge a normal GUI restart after a complete INI import.
 		theApp.SignalAutomationReady();
+		if (CPage1* page1 = m_MainTab.GetPage1())
+			page1->RestoreLastSessionState();
 	}
+
+	extern CIniFile g_ini;
+	const bool badgeEnabled = !theApp.GetAutomationOptions().enabled &&
+		(g_ini.GetInt(_T("options"), _T("ShowProxyBadge"), 1) != 0);
+	m_badgeOverlay.Initialize(
+		[this](DWORD pid) -> bool {
+			CPage3* page3 = m_MainTab.GetPage3();
+			return page3 && page3->IsProcessHooked(pid) != FALSE;
+		},
+		[this]() -> CProxyBadgeOverlay::BadgeState {
+			CPage1* page1 = m_MainTab.GetPage1();
+			return page1 ? page1->GetProxyBadgeState() : CProxyBadgeOverlay::BadgeState();
+		},
+		badgeEnabled,
+		[this]() {
+			if (IsWindowEnabled())
+				ShowAndActivate();
+		});
 
 	return TRUE;  // 除非将焦点设置到控件，否则返回 TRUE
 }
@@ -948,7 +990,18 @@ LRESULT CProxyLaneDlg::OnProxyStatusChanged(WPARAM, LPARAM)
 	if (!m_MainTab.IsProxyRunning()) m_MainTab.GetPage3()->ClearBrowserNotifications();
 	RefreshProfileCommandServer();
 	UpdateTaskbarIcon();
+	m_badgeOverlay.RefreshNow();
 	return 0;
+}
+
+void CProxyLaneDlg::SetProxyBadgeEnabled(bool enabled)
+{
+	m_badgeOverlay.SetEnabled(enabled);
+}
+
+void CProxyLaneDlg::RefreshProxyBadge()
+{
+	m_badgeOverlay.RefreshNow();
 }
 
 LRESULT CProxyLaneDlg::OnProfileCommandRequest(WPARAM, LPARAM lParam)
@@ -1045,6 +1098,7 @@ HCURSOR CProxyLaneDlg::OnQueryDragIcon()
 
 void CProxyLaneDlg::OnDestroy()
 {
+	m_badgeOverlay.Shutdown();
 	if (m_automationWait) UnregisterWaitEx(m_automationWait, INVALID_HANDLE_VALUE);
 	m_automationWait = NULL;
 	if (m_automationTarget) CloseHandle(m_automationTarget);
@@ -1244,41 +1298,150 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 
 	CPage1* page1 = m_MainTab.GetPage1();
 	std::vector<CString> profiles;
-	if (m_MainTab.IsProxyRunning())
+	const BOOL running = m_MainTab.IsProxyRunning();
+	const CString activeProfile = running
+		? m_MainTab.GetRunningProfileName()
+		: (page1 ? page1->GetSelectedProfileName() : CString());
+
+	if (running)
 	{
 		CString runningText = Localization::Format(_T("tray.running_profile"),
-			static_cast<LPCTSTR>(m_MainTab.GetRunningProfileName()));
+			static_cast<LPCTSTR>(activeProfile));
 		menu.AppendMenu(MF_STRING | MF_DISABLED | MF_GRAYED, 0, runningText);
-		menu.AppendMenu(MF_STRING, TASKBAR_MENU_STOP_PROXY,
-			Localization::Get(_T("action.stop_proxy")));
 	}
-	else
-	{
-		CMenu profileMenu;
-		if (profileMenu.CreatePopupMenu())
-		{
-			if (page1)
-				page1->GetSavedProfileNames(profiles);
 
-			if (profiles.empty())
+	struct TrayProfileAction
+	{
+		CString profileName;
+		CString nodeName;
+		bool isSubscriptionNode = false;
+	};
+	std::vector<TrayProfileAction> trayActions;
+	std::vector<std::unique_ptr<CMenu>> subMenus;
+
+	CMenu profileMenu;
+	if (profileMenu.CreatePopupMenu())
+	{
+		if (page1)
+			page1->GetSavedProfileNames(profiles);
+
+		if (profiles.empty())
+		{
+			profileMenu.AppendMenu(MF_STRING | MF_DISABLED | MF_GRAYED, 0,
+				Localization::Get(_T("tray.no_profiles")));
+		}
+		else
+		{
+			std::vector<CPage1::CustomProfileEntry> customProfiles;
+			if (page1)
+				page1->GetCustomProfiles(customProfiles);
+
+			for (size_t index = 0; index < profiles.size(); ++index)
 			{
-				profileMenu.AppendMenu(MF_STRING | MF_DISABLED | MF_GRAYED, 0,
-					Localization::Get(_T("tray.no_profiles")));
-			}
-			else
-			{
-				for (size_t index = 0; index < profiles.size(); ++index)
+				const CString& profileName = profiles[index];
+				const bool isActiveProfile = !activeProfile.IsEmpty() && profileName.CompareNoCase(activeProfile) == 0;
+				bool isDirect = false, isSub = false, isCustom = false;
+				CString typeTag;
+				if (page1 && page1->ClassifyProfile(profileName, isDirect, isSub, isCustom, typeTag))
 				{
-					profileMenu.AppendMenu(MF_STRING,
-						TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(index),
-						EscapeMenuText(profiles[index]));
+					if (isCustom)
+						continue; // Placed under the Custom group submenu below.
+				}
+
+				std::vector<Vmess::SubscriptionNode> subNodes;
+				CString selectedNode;
+				if (page1 && page1->GetSubscriptionNodesForProfile(profileName, subNodes, selectedNode))
+				{
+					std::unique_ptr<CMenu> subMenu(new CMenu());
+					if (subMenu->CreatePopupMenu())
+					{
+						if (subNodes.empty())
+						{
+							subMenu->AppendMenu(MF_STRING | MF_DISABLED | MF_GRAYED, 0,
+								Localization::Get(_T("sub.no_nodes")));
+						}
+						else
+						{
+							for (size_t n = 0; n < subNodes.size(); ++n)
+							{
+								const CString nodeName = VmessUi::FromUtf8(subNodes[n].name);
+								CString nodeType = VmessUi::FromUtf8(subNodes[n].type);
+								nodeType.MakeUpper();
+								const CString label = nodeType.IsEmpty() ? nodeName : (nodeName + L" \x00b7 " + nodeType);
+								UINT flags = MF_STRING;
+								if (isActiveProfile && !selectedNode.IsEmpty() && nodeName == selectedNode)
+									flags |= MF_CHECKED;
+								const UINT cmdId = TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(trayActions.size());
+								TrayProfileAction action;
+								action.profileName = profileName;
+								action.nodeName = nodeName;
+								action.isSubscriptionNode = true;
+								trayActions.push_back(action);
+								subMenu->AppendMenu(flags, cmdId, EscapeMenuText(label));
+							}
+						}
+						UINT popFlags = MF_POPUP;
+						if (isActiveProfile)
+							popFlags |= MF_CHECKED;
+						profileMenu.AppendMenu(popFlags,
+							reinterpret_cast<UINT_PTR>(subMenu->GetSafeHmenu()),
+							EscapeMenuText(profileName));
+						subMenus.push_back(std::move(subMenu));
+						continue;
+					}
+				}
+
+				UINT flags = MF_STRING;
+				if (isActiveProfile)
+					flags |= MF_CHECKED;
+				const UINT cmdId = TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(trayActions.size());
+				TrayProfileAction action;
+				action.profileName = profileName;
+				trayActions.push_back(action);
+				profileMenu.AppendMenu(flags, cmdId, EscapeMenuText(profileName));
+			}
+
+			if (!customProfiles.empty() && page1)
+			{
+				std::unique_ptr<CMenu> customMenu(new CMenu());
+				if (customMenu->CreatePopupMenu())
+				{
+					bool activeIsCustom = false;
+					for (size_t c = 0; c < customProfiles.size(); ++c)
+					{
+						const CString& customName = customProfiles[c].name;
+						const bool isActiveCustom = !activeProfile.IsEmpty() && customName.CompareNoCase(activeProfile) == 0;
+						if (isActiveCustom)
+							activeIsCustom = true;
+						UINT flags = MF_STRING;
+						if (isActiveCustom)
+							flags |= MF_CHECKED;
+						const UINT cmdId = TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(trayActions.size());
+						TrayProfileAction action;
+						action.profileName = customName;
+						trayActions.push_back(action);
+						customMenu->AppendMenu(flags, cmdId, EscapeMenuText(customName));
+					}
+					UINT popFlags = MF_POPUP;
+					if (activeIsCustom)
+						popFlags |= MF_CHECKED;
+					profileMenu.AppendMenu(popFlags,
+						reinterpret_cast<UINT_PTR>(customMenu->GetSafeHmenu()),
+						EscapeMenuText(page1->GetCustomGroupName()));
+					subMenus.push_back(std::move(customMenu));
 				}
 			}
-
-			menu.AppendMenu(MF_POPUP,
-				reinterpret_cast<UINT_PTR>(profileMenu.Detach()),
-				Localization::Get(_T("action.start_proxy")));
 		}
+
+		menu.AppendMenu(MF_POPUP,
+			reinterpret_cast<UINT_PTR>(profileMenu.Detach()),
+			Localization::Get(_T("tray.proxy_menu")));
+	}
+
+	if (running)
+	{
+		menu.AppendMenu(MF_STRING, TASKBAR_MENU_STOP_PROXY,
+			Localization::Get(_T("action.stop_proxy")));
 	}
 
 	menu.AppendMenu(MF_SEPARATOR);
@@ -1309,10 +1472,18 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 		PostMessage(WM_CLOSE);
 	}
 	else if (command >= TASKBAR_MENU_PROFILE_FIRST &&
-		command < TASKBAR_MENU_PROFILE_FIRST + profiles.size())
+		command < TASKBAR_MENU_PROFILE_FIRST + trayActions.size())
 	{
-		StartProxyFromTaskbarProfile(
-			profiles[command - TASKBAR_MENU_PROFILE_FIRST]);
+		const TrayProfileAction& action = trayActions[command - TASKBAR_MENU_PROFILE_FIRST];
+		if (action.isSubscriptionNode)
+		{
+			if (page1 && !page1->SwitchSubscriptionNode(action.profileName, action.nodeName, TRUE))
+				ShowAndActivate();
+		}
+		else
+		{
+			StartProxyFromTaskbarProfile(action.profileName);
+		}
 	}
 }
 
@@ -1329,17 +1500,7 @@ void CProxyLaneDlg::StartProxyFromTaskbarProfile(LPCTSTR profileName)
 			return;
 	}
 
-	if (!page1->LoadProfileByName(profileName))
-	{
-		ShowAndActivate();
-		MessageBox(
-			Localization::Format(_T("tray.profile_load_failed"), profileName),
-			Localization::Get(_T("proxy.start_failed_title")),
-			MB_OK | MB_ICONERROR);
-		return;
-	}
-
-	if (!page1->StartProxyFromUi())
+	if (!page1->SwitchToSavedProfile(profileName, TRUE, TRUE))
 		ShowAndActivate();
 }
 
@@ -1373,16 +1534,83 @@ void CProxyLaneDlg::OnWindowPosChanging(WINDOWPOS* position)
 	}
 }
 
+bool CProxyLaneDlg::ConfirmTunConflict(const CString& adapter, bool paused)
+{
+	if (paused) ShowAndActivate();
+	const CString title = Localization::Get(L"tun.title");
+	const CString message = Localization::Format(paused ? L"tun.paused" : L"tun.start_warning", static_cast<LPCTSTR>(adapter));
+	const CString accept = Localization::Get(paused ? L"tun.restart" : L"tun.continue");
+	const CString decline = Localization::Get(paused ? L"tun.keep_stopped" : L"tun.cancel");
+	using TaskDialogFn = HRESULT (WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+	HMODULE module = GetModuleHandleW(L"comctl32.dll");
+	const auto dialog = module ? reinterpret_cast<TaskDialogFn>(GetProcAddress(module, "TaskDialogIndirect")) : nullptr;
+	if (dialog)
+	{
+		const TASKDIALOG_BUTTON buttons[] = {{IDNO, decline}, {IDYES, accept}};
+		TASKDIALOGCONFIG config = {sizeof(config)};
+		config.hwndParent = m_hWnd;
+		config.pszWindowTitle = title;
+		config.pszContent = message;
+		config.pszMainIcon = TD_WARNING_ICON;
+		config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+		config.cButtons = _countof(buttons);
+		config.pButtons = buttons;
+		config.nDefaultButton = IDNO;
+		int answer = IDNO;
+		if (SUCCEEDED(dialog(&config, &answer, nullptr, nullptr))) return answer == IDYES;
+	}
+	return MessageBox(message, title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+}
+
+void CProxyLaneDlg::ShowTunWarning(const CString& adapter)
+{
+	if (m_tunAdapter != adapter) m_tunIgnored = false;
+	m_tunAdapter = adapter;
+	const bool visible = !adapter.IsEmpty() && !m_tunIgnored;
+	if (!m_tunWarning.GetSafeHwnd()) return;
+	if (visible)
+		m_tunWarning.SetStatus(Localization::Format(L"tun.banner", static_cast<LPCTSTR>(adapter)),
+			CStatusLabel::TONE_WARNING);
+	m_tunWarning.ShowWindow(visible ? SW_SHOWNA : SW_HIDE);
+	m_tunStop.ShowWindow(visible ? SW_SHOWNA : SW_HIDE);
+	m_tunIgnore.ShowWindow(visible ? SW_SHOWNA : SW_HIDE);
+	LayoutMainContent();
+}
+
+void CProxyLaneDlg::OnTunStop()
+{
+	m_MainTab.GetPage1()->StopProxy();
+}
+
+void CProxyLaneDlg::OnTunIgnore()
+{
+	m_tunIgnored = true;
+	ShowTunWarning(m_tunAdapter);
+}
+
+void CProxyLaneDlg::LayoutMainContent()
+{
+	if (!m_MainTab.GetSafeHwnd()) return;
+	CRect rc;
+	GetClientRect(rc);
+	if (m_tunWarning.GetSafeHwnd() && (m_tunWarning.GetStyle() & WS_VISIBLE))
+	{
+		const int gap = UiTheme::ScaleForWindow(m_hWnd, 8);
+		const int height = UiTheme::ScaleForWindow(m_hWnd, 28);
+		const int stopWidth = UiTheme::ScaleForWindow(m_hWnd, 105);
+		const int ignoreWidth = UiTheme::ScaleForWindow(m_hWnd, 70);
+		m_tunIgnore.MoveWindow(rc.right - ignoreWidth - gap, gap, ignoreWidth, height);
+		m_tunStop.MoveWindow(rc.right - stopWidth - ignoreWidth - 2 * gap, gap, stopWidth, height);
+		m_tunWarning.MoveWindow(gap, gap, max(0, rc.Width() - stopWidth - ignoreWidth - 4 * gap), height);
+		rc.top += height + 2 * gap;
+	}
+	m_MainTab.MoveWindow(rc);
+}
+
 void CProxyLaneDlg::OnSize(UINT nType, int cx, int cy)
 {
 	CModernDialog::OnSize(nType, cx, cy);
-
-	if (m_MainTab.m_hWnd)
-	{
-		CRect rc;
-		GetClientRect(rc);
-		m_MainTab.MoveWindow(rc);
-	}
+	LayoutMainContent();
 	PositionAdminDropOverlay();
 	PositionNormalDropBanner();
 }
@@ -1539,6 +1767,12 @@ BOOL CProxyLaneDlg::HandleDroppedFiles(
 			CStatusLabel::TONE_INFO);
 		return TRUE;
 	}
+	CString gateReason;
+	if (page1->IsVmessCoreBlockingLaunch(&gateReason))
+	{
+		m_MainTab.ShowTransientStatus(gateReason, CStatusLabel::TONE_WARNING);
+		return TRUE;
+	}
 
 	const UINT fileCount = DragQueryFile(dropInfo, 0xFFFFFFFF, NULL, 0);
 	for (UINT index = 0; index < fileCount; ++index)
@@ -1582,6 +1816,12 @@ void CProxyLaneDlg::LaunchDroppedApplication(const InstalledApplications::Applic
 	if (!page1 || !page3 || !page1->IsProxyRunning())
 	{
 		m_MainTab.ShowTransientStatus(Localization::Get(_T("dialog.unsaved_drop")), CStatusLabel::TONE_INFO);
+		return;
+	}
+	CString gateReason;
+	if (page1->IsVmessCoreBlockingLaunch(&gateReason))
+	{
+		m_MainTab.ShowTransientStatus(gateReason, CStatusLabel::TONE_WARNING);
 		return;
 	}
 	const AppLaunchResult result = page3->LaunchInteractiveApplication(app, elevationMode);

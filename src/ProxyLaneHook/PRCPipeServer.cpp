@@ -20,14 +20,44 @@
 //CString g_szPRCPipeServerName;
 GUID g_GuidPipeName;
 
+static bool IsPipeClientChild(HANDLE process, const HookNewProcessInfo& child, DWORD pipeClientPid)
+{
+	struct ProcessBasicInfo
+	{
+		LONG exitStatus;
+		PVOID peb;
+		ULONG_PTR affinityMask;
+		LONG basePriority;
+		ULONG_PTR processId;
+		ULONG_PTR parentProcessId;
+	} info = { 0 };
+	typedef LONG (WINAPI *QueryProcessInfo)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+	QueryProcessInfo query = reinterpret_cast<QueryProcessInfo>(GetProcAddress(
+		GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+	FILETIME created, exited, kernel, user;
+	ULARGE_INTEGER creation = { 0 };
+	if (GetProcessTimes(process, &created, &exited, &kernel, &user))
+	{
+		creation.LowPart = created.dwLowDateTime;
+		creation.HighPart = created.dwHighDateTime;
+	}
+	return pipeClientPid && child.processCreateTime && creation.QuadPart == child.processCreateTime &&
+		query && query(process, 0, &info, sizeof(info), NULL) >= 0 &&
+		info.processId == child.dwProcessId && info.parentProcessId == pipeClientPid;
+}
+
+static HANDLE OpenChildForIdentity(DWORD processId)
+{
+	HANDLE process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, processId);
+	return process ? process : OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, processId);
+}
+
 static BOOL AuthorizeAppContainerChild(CGlobalProxy *proxy,
-	const HookNewProcessInfo& child, DWORD pipeClientPid)
+	const HookNewProcessInfo& child, DWORD pipeClientPid, bool& verifiedChild)
 {
 	// A PID received from a client must not authorize an unrelated package.
 	// Bind a package grant to the actual parent's PID and child's creation time.
-	HANDLE process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */,
-		FALSE, child.dwProcessId);
-	if (!process) process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, child.dwProcessId);
+	HANDLE process = OpenChildForIdentity(child.dwProcessId);
 	if (!process)
 	{
 		// An alternate-user/elevated parent may hold an injection handle that
@@ -43,31 +73,10 @@ static BOOL AuthorizeAppContainerChild(CGlobalProxy *proxy,
 		CloseHandle(process);
 		return TRUE; // Same compatibility case as above; no authorization added.
 	}
+	verifiedChild = success && IsPipeClientChild(process, child, pipeClientPid);
 	if (success && !sid.empty())
 	{
-		struct ProcessBasicInfo
-		{
-			LONG exitStatus;
-			PVOID peb;
-			ULONG_PTR affinityMask;
-			LONG basePriority;
-			ULONG_PTR processId;
-			ULONG_PTR parentProcessId;
-		} info = { 0 };
-		typedef LONG (WINAPI *QueryProcessInfo)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-		QueryProcessInfo query = reinterpret_cast<QueryProcessInfo>(GetProcAddress(
-			GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
-		FILETIME created, exited, kernel, user;
-		ULARGE_INTEGER creation = { 0 };
-		if (GetProcessTimes(process, &created, &exited, &kernel, &user))
-		{
-			creation.LowPart = created.dwLowDateTime;
-			creation.HighPart = created.dwHighDateTime;
-		}
-		if (!pipeClientPid || !child.processCreateTime ||
-			creation.QuadPart != child.processCreateTime || !query ||
-			query(process, 0, &info, sizeof(info), NULL) < 0 ||
-			info.processId != child.dwProcessId || info.parentProcessId != pipeClientPid)
+		if (!verifiedChild)
 		{
 			success = FALSE;
 			error = ERROR_ACCESS_DENIED;
@@ -429,7 +438,10 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 					goto SEC_ERROR;
                 if(extended) {
                     ProxySettingsInfo settings={};m_pPRC->GetProxySettingsInfo(&settings);
-                    DWORD policy=BrowserQuicPolicy::Preference()&&settings.bHookUDP&&!settings.bBlockUDP?1:0;
+                    DWORD policy=BrowserQuicPolicy::Preference()&&settings.bHookUDP&&!settings.bBlockUDP
+                        ? PRC_STARTUP_BROWSER_QUIC : 0;
+                    if (auto* provider = m_pPRC->m_pGlobalProxy->GetSettingsInstance())
+                        if (provider->IsSystemProxyIsolationEnabled()) policy |= PRC_STARTUP_ISOLATE_SYSTEM_PROXY;
                     if(!WritePipe(hPipe,&policy,sizeof(policy)))goto SEC_ERROR;
                 }
                 if(launcherExtended && !WritePipe(hPipe,&launcher,launcherSize))goto SEC_ERROR;
@@ -572,6 +584,38 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 			}
 			break;
 
+		case PRCPD_GET_LANGUAGE_OVERRIDE:
+			{
+				if (hdr.dataSize != 0) goto SEC_ERROR;
+				ProxyLanguagePayload payload = {
+					PROXY_LANGUAGE_PAYLOAD_VERSION, sizeof(ProxyLanguagePayload),
+					m_pPRC->TakeLaunchLanguage(pipeClientPid)
+				};
+				hdr.action = PRCPD_REPLY;
+				hdr.flag = 1;
+				hdr.dataSize = sizeof(payload);
+				if (!WritePipe(hPipe, &hdr, sizeof(hdr)) ||
+					!WritePipe(hPipe, &payload, sizeof(payload)))
+					goto SEC_ERROR;
+			}
+			break;
+
+		case PRCPD_GET_TIMEZONE_INFO:
+			{
+				ProxyTimezonePayload payload = {};
+				const BOOL ok = hdr.dataSize == 0 &&
+					m_pPRC->GetProxyTimezoneInfo(&payload) &&
+					payload.version == PROXY_TIMEZONE_PAYLOAD_VERSION &&
+					payload.size == sizeof(payload);
+				hdr.action = PRCPD_REPLY;
+				hdr.flag = ok ? 1 : 0;
+				hdr.dataSize = ok ? sizeof(payload) : 0;
+				if (!WritePipe(hPipe, &hdr, sizeof(hdr)) ||
+					(ok && !WritePipe(hPipe, &payload, sizeof(payload))))
+					goto SEC_ERROR;
+			}
+			break;
+
 		case PRCPD_LAUNCH_PACKAGED_APP:
             {
                 AppLauncherRequest request = {};
@@ -606,8 +650,9 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 				hdr.dataSize = 0;
 
 				hdr.flag = recordOnly || (BYTE)m_pPRC->m_pGlobalProxy->GetLogInstance()->ShouldInjectNewProcess(&hnpi);
+				bool verifiedChild = false;
 				if (!recordOnly && !queryOnly && hdr.flag && !AuthorizeAppContainerChild(
-					m_pPRC->m_pGlobalProxy, hnpi, pipeClientPid))
+					m_pPRC->m_pGlobalProxy, hnpi, pipeClientPid, verifiedChild))
 				{
 					const DWORD error = GetLastError();
 					CString text;
@@ -616,6 +661,19 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 					m_pPRC->m_pGlobalProxy->GetLogInstance()->LogText(text);
 					hdr.flag = false;
 				}
+				// The elevated helper reports its suspended child before installing the hook.
+				// Preserve record-only proxy policy while verifying the launch identity.
+				if (recordOnly && pipeClientPid && hnpi.dwThreadId)
+				{
+					HANDLE child = OpenChildForIdentity(hnpi.dwProcessId);
+					if (child)
+					{
+						verifiedChild = IsPipeClientChild(child, hnpi, pipeClientPid);
+						CloseHandle(child);
+					}
+				}
+				if (hdr.flag && verifiedChild && hnpi.dwThreadId)
+					m_pPRC->SetLanguageLaunch(hnpi.dwProcessId, hnpi.processCreateTime);
 
 				if (! WritePipe(hPipe, &hdr, sizeof(hdr)))
 					goto SEC_ERROR;
@@ -634,6 +692,8 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 				if(! ReadPipe(hPipe, &hnpi, hdr.dataSize))
 					goto SEC_ERROR;
 
+				if (!hdr.flag)
+					m_pPRC->CancelLanguageLaunch(hnpi.dwProcessId, hnpi.processCreateTime);
 				m_pPRC->m_pGlobalProxy->GetLogInstance()->OnChildInjectionResult(
 					&hnpi,
 					hdr.flag != 0);

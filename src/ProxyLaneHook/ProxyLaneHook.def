@@ -1,4 +1,5 @@
 EXPORTS
+	QueryTimezoneHttps
 	GetGlobalProxyInstance
 	ReleaseGlobalProxyInstance
 	gp_HookWinsock

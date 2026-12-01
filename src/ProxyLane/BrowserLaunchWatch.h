@@ -114,6 +114,36 @@ namespace BrowserLaunchWatch
 		const std::wstring name = path.substr(slash == std::wstring::npos ? 0 : slash + 1);
 		return !_wcsicmp(name.c_str(), L"msedge.exe") || !_wcsicmp(name.c_str(), L"chrome.exe");
 	}
+	inline bool EnsureElevatedBrowserLaunchSwitch(const std::wstring& path, std::wstring& commandLine)
+	{
+		if (!Supported(path)) return true;
+		int argumentCount = 0;
+		LPWSTR* arguments = CommandLineToArgvW(commandLine.c_str(), &argumentCount);
+		if (!arguments) return false;
+		bool alreadyPresent = false;
+		for (int index = 1; index < argumentCount; ++index)
+		{
+			if (std::wstring(arguments[index]) == L"--") break;
+			if (std::wstring(arguments[index]) == L"--do-not-de-elevate")
+			{
+				alreadyPresent = true;
+				break;
+			}
+		}
+		LocalFree(arguments);
+		if (alreadyPresent) return true;
+
+		const std::wstring executable = path.find_first_of(L" \t") == std::wstring::npos
+			? path : L"\"" + path + L"\"";
+		if (commandLine.compare(0, executable.size(), executable) != 0 ||
+			(commandLine.size() > executable.size() && commandLine[executable.size()] != L' ' &&
+			 commandLine[executable.size()] != L'\t'))
+		{
+			return false;
+		}
+		commandLine.insert(executable.size(), L" --do-not-de-elevate");
+		return true;
+	}
 	inline bool Matches(const ProxyProcessIdentity::Snapshot& snapshot, const Identity& identity)
 	{
 		const auto found = snapshot.creationTimes.find(identity.pid);

@@ -10,16 +10,24 @@
 #include "LaunchPanel.h"
 #include "AsyncSnapshot.h"
 #include "AutomationProcessWait.h"
+#include "vmess\LatencyProbe.h"
+#include "TimezoneProbe.h"
 #include <list>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <vector>
+#include <thread>
 struct AutomationOptions;
 
 #define WM_WINDOW_FINDER_BEGIN    (WM_APP + 201)
 #define WM_WINDOW_FINDER_UPDATE   (WM_APP + 202)
 #define WM_WINDOW_FINDER_COMPLETE (WM_APP + 203)
-#define WM_PROCESS_LIST_REQUEST (WM_APP + 205)
+#define WM_PROCESS_LIST_REQUEST   (WM_APP + 205)
+#define WM_LATENCY_PROGRESS       (WM_APP + 210)
+#define WM_TIMEZONE_PROBE_RESULT  (WM_APP + 211)
+#define WM_LANGUAGE_PROBE_EXPIRED (WM_APP + 212)
 
 #define WM_WINDOW_FINDER_CANCEL   (WM_APP + 204)
 
@@ -60,6 +68,18 @@ protected:
 
 	BOOL m_tracking;
 
+	DECLARE_MESSAGE_MAP()
+};
+
+class CProcessLoadingIndicator : public CWnd
+{
+public:
+	BOOL Create(CWnd* parent, UINT id);
+	void SetAngle(float angle);
+protected:
+	afx_msg void OnPaint();
+	afx_msg BOOL OnEraseBkgnd(CDC* dc);
+	float m_angle = 0.0f;
 	DECLARE_MESSAGE_MAP()
 };
 
@@ -107,6 +127,7 @@ enum AppLaunchElevationMode
 
 class CPage3 : public CModernDialog
 	, public IProxyLog
+	, public IProxyTesterCallback
 {
 	DECLARE_DYNAMIC(CPage3)
 
@@ -117,6 +138,8 @@ class CPage3 : public CModernDialog
 #define TIMER_LAUNCH_PANEL 0x104
 #define TIMER_PROCESS_RESULT 0x105
 #define TIMER_PROCESS_FILTER 0x106
+#define TIMER_LATENCY_POLL 0x107
+#define TIMER_PROCESS_SPINNER 0x108
 
 public:
 	CPage3(CWnd* pParent = NULL);   // 标准构造函数
@@ -155,6 +178,8 @@ private:
 	BOOL m_pollingProcesses = FALSE;
 	BOOL m_processSlowShown = FALSE;
 	BOOL m_processStatusShown = FALSE;
+	BOOL m_processLoading = FALSE;
+	DWORD m_processSpinnerTick = 0;
 	int m_processApplyIndex = 0;
 	DWORD m_processQueryTick = 0;
 	HWND m_pendingFinderTarget = NULL;
@@ -163,9 +188,117 @@ private:
 	CSoftEdit m_processSearch;
 	CToggleButton m_onlyHooked;
 	CStatic m_filterEmpty;
+	CProcessLoadingIndicator m_processLoadingIndicator;
+	CStatic m_quickProfileLabel;
+	CSoftCombo m_quickProfileCombo;
+	CNodeLatencyCombo m_quickNodeCombo;
+	CModernButton m_btnLatencyProbe;
+	CStatic m_timezoneStatus;
+	CStatic m_languageStatus;
+	CSoftCombo m_languageModeCombo;
+	CSoftCombo m_languageTagCombo;
+	CModernButton m_btnLanguageRefresh;
+	BOOL m_syncingLanguage = FALSE;
+	BOOL m_languageAutoFailed = FALSE;
+	CSoftCombo m_timezoneModeCombo;
+	CSoftCombo m_timezoneKeyCombo;
+	CModernButton m_btnTimezoneRefresh;
+	std::vector<CString> m_timezoneKeys;
+	BOOL m_syncingTimezone = FALSE;
+	DWORD m_timezoneAutoStartedTick = 0;
+	BOOL m_timezoneAutoFailed = FALSE;
+	BOOL m_timezoneAutoDirect = FALSE;
+	BOOL m_timezoneProbeRunning = FALSE;
+	BOOL m_timezoneAutoReady = FALSE;
+	BOOL m_timezoneForceProbe = FALSE;
+	CString m_timezoneAutoDisplay;
+	ULONG m_timezoneProbeGeneration = 0;
+	std::thread m_timezoneProbeThread;
+	struct TimezoneProbeCacheEntry
+	{
+		CString routeKey;
+		CString display;
+		ProxyTimezonePayload payload = {};
+		DWORD language = PROXY_LANGUAGE_SYSTEM;
+		DWORD expiresTick = 0;
+		DWORD languageExpiresTick = 0;
+	};
+	std::vector<TimezoneProbeCacheEntry> m_timezoneProbeCache;
+	BOOL m_syncingQuickProfile = FALSE;
+	BOOL m_syncingQuickNode = FALSE;
+	struct QuickGroupItem
+	{
+		enum Kind { DIRECT = 0, SUBSCRIPTION, CUSTOM_GROUP };
+		Kind kind = DIRECT;
+		CString name;
+	};
+	std::vector<QuickGroupItem> m_quickGroups;
+	std::vector<CString> m_quickNodeNames;
+	struct CachedGroupLatency
+	{
+		DWORD updatedTick = 0;
+		std::map<CString, CNodeLatencyCombo::LatencyInfo> items;
+	};
+	struct LatencyUiBridge
+	{
+		std::mutex mutex;
+		HWND hwnd = NULL;
+		uint64_t generation = 0;
+		std::vector<std::pair<CString, int>> pendingItems;
+		bool mihomoCompleted = false;
+	};
+	struct ActiveNativeTester
+	{
+		IProxyTester* tester = NULL;
+		CString key;
+		DWORD startTick = 0;
+		uint64_t generation = 0;
+		bool completed = false;
+		int delayMs = -1;
+	};
+	std::map<CString, CachedGroupLatency> m_latencyCache;
+	Vmess::LatencyProbeSession m_latencySession;
+	std::shared_ptr<LatencyUiBridge> m_latencyBridge;
+	IGlobalProxy* m_latencyTestProxy = NULL;
+	std::vector<ActiveNativeTester> m_nativeTesters;
+	uint64_t m_latencyGeneration = 0;
+	CString m_inFlightLatencyGroup;
+	std::vector<CString> m_inFlightItemKeys;
+	bool m_mihomoProbeExpected = false;
+	CString MakeActiveLatencyGroupKey() const;
+	void ApplyLatencyCacheToCombo(const CString& groupKey);
+	void StartNativeRouteProbe(const CString& profileName, const ProxyInfo& firstHop, const ProxyChain& chain, uint64_t gen);
+	void CheckFinalizeLatencyProbe();
+	void RequestLatencyProbe(bool force, const CString& onlyNode = CString());
+	void PollLatencyProbe();
+	afx_msg LRESULT OnLatencyProgress(WPARAM generation, LPARAM);
+	afx_msg LRESULT OnLatencyRefresh(WPARAM itemIndex, LPARAM comboHwnd);
+public:
+	void CancelLatencyProbe();
+	void InvalidateLatencyCache(LPCTSTR groupKey = NULL);
+	void OnTimezoneRouteChanged(BOOL forceProbe = FALSE);
+	void OnProxyTesterCallback(IProxyTester* pTester, int nErrorCode, WPARAM wParam, LPARAM lParam);
+private:
 	CString m_filterText;
 	bool m_filterHooked = false;
 	afx_msg void OnProcessFilterChanged();
+	afx_msg void OnQuickProfileDropdown();
+	afx_msg void OnQuickProfileSelChange();
+	afx_msg void OnQuickNodeDropdown();
+	afx_msg void OnQuickNodeSelChange();
+	afx_msg void OnLatencyProbeClicked();
+	void LayoutQuickProfileControls();
+	void RefreshTimezoneControls();
+	void RefreshLanguageControls();
+	LRESULT OnLanguageProbeExpired(WPARAM, LPARAM);
+	afx_msg void OnLanguageSelectionChanged();
+	afx_msg void OnLanguageRefreshClicked();
+	void PopulateTimezoneKeys();
+	void StartTimezoneProbe();
+	LRESULT OnTimezoneProbeResult(WPARAM, LPARAM);
+	afx_msg void OnTimezoneModeSelChange();
+	afx_msg void OnTimezoneKeySelChange();
+	afx_msg void OnTimezoneRefreshClicked();
 	void BeginFilteredUpdate(bool filterChanged);
 	void PollProcessList();
 	void ApplyProcessBatch(bool filterChanged = false);
@@ -191,6 +324,9 @@ private:
 	// every cell: UI Automation hooks can make even same-thread SendMessage slow.
 	std::vector<DisplayedProcess> m_displayedProcesses;
 	std::map<DWORD, CString> m_processTreePrefixes;
+	std::set<DWORD> m_processTreeParents;
+	std::map<DWORD, ULONGLONG> m_collapsedProcessNodes;
+	std::map<DWORD, ULONGLONG> m_expandedProcessNodes;
 	CString m_processNameSearchText;
 	DWORD m_processNameSearchTick;
 	HWND m_finderTargetWindow;
@@ -206,6 +342,7 @@ private:
 	BOOL m_showingBrowserWarning = FALSE;
 	BOOL IsBrowserCandidateHooked(const BrowserLaunchWatch::Identity& identity) const;
 	BrowserLaunchWatch::Observation CaptureBrowserCandidates(LPCTSTR path, BOOL shellLaunch);
+	BOOL ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path);
 	std::vector<BrowserLaunchWatch::Identity> m_pendingBrowserSelection;
 	void WatchBrowserLaunch(BrowserLaunchWatch::Observation observation, DWORD pid, ULONGLONG time, DWORD started);
 	void CheckBrowserLaunches();
@@ -213,7 +350,7 @@ private:
 		const std::vector<BrowserLaunchWatch::Identity>& targets, BOOL terminate);
 
 	static int CALLBACK CompareProcessItems(LPARAM leftParam, LPARAM rightParam, LPARAM sortParam);
-	void BuildProcessTree();
+	void BuildProcessTree(const std::set<std::pair<DWORD, ULONGLONG>>* filterSubset = NULL);
 	void AppendProcessTree(
 		DWORD pid,
 		const CString& displayPrefix,
@@ -223,6 +360,7 @@ private:
 		int& treeOrder);
 	void ApplyProcessSort();
 	void UpdateProcessNameDisplay();
+	afx_msg void OnProcessListClick(NMHDR* notifyHeader, LRESULT* result);
 	void UpdateSortIndicator();
 	BOOL SelectFirstProcessByNamePrefix(const CString& prefix);
 	void ClearWindowFinderHighlight();
@@ -257,12 +395,14 @@ private:
 	void RefreshLaunchPanel();
 	BOOL HasConfiguredProxy() const;
 	void SetProcessesExpanded(BOOL expanded);
+	void DrawProcessLoadingIndicator();
 
 public:
 
 	void OnPageActivated();
 	int UpdatePslist(BOOL bRefresh);
 	BOOL ProxyProcess(DWORD dwPid);
+	BOOL IsProcessHooked(DWORD dwPid) const;
 	BOOL GetRunningHookedProcesses(std::vector<_myPROCESSINFO>& processes);
 	BOOL HasBrowserNotification() const { return m_browserNotificationActive; }
 	void OpenBrowserNotification();
@@ -298,6 +438,7 @@ public:
 		const CString& initialArguments = CString(), AutomationProcessIdentity* process = NULL);
 	AppLaunchResult InjectNewProcess(LPHookNewProcessInfo lphnpi);
 	BOOL ShouldProxyChildProcess(LPHookNewProcessInfo lphnpi);
+	void RefreshQuickProfileCombo();
 
 	//////////////////////////////////////////////////////////////////////////
 

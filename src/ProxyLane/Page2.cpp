@@ -4,6 +4,7 @@
 #include "stdafx.h"
 #include "ProxyLane.h"
 #include "Page2.h"
+#include "MainTab.h"
 #include "Localization.h"
 
 namespace
@@ -537,12 +538,16 @@ void CPage2::OnConnectionFailure(const LPPRCClient client, LPCWSTR processName,
 		static_cast<LPCTSTR>(name), client->dwPid, static_cast<LPCTSTR>(endpoint),
 		client->sType == SOCK_DGRAM ? _T("UDP") : _T("TCP"),
 		static_cast<LPCTSTR>(stageText), error));
+	if (g_MainTab && g_MainTab->GetPage1())
+		g_MainTab->GetPage1()->ReportProxyRuntimeFailure(true, client->sType != SOCK_DGRAM, error);
 }
 
 void CPage2::OnProxyFailure(const LPPRCClient client, LPCWSTR processName,
 	LPCWSTR target, BOOL connectingProxy, DWORD error, LPCWSTR detail)
 {
 	if (!client) return;
+	if (g_MainTab && g_MainTab->GetPage1())
+		g_MainTab->GetPage1()->ReportProxyRuntimeFailure(connectingProxy != FALSE, client->sType != SOCK_DGRAM, error);
 	CString name = LogProcessName(processName);
 	CString reason = Localization::Get(error == WSAETIMEDOUT ?
 		_T("log.connection_timeout") : connectingProxy ?

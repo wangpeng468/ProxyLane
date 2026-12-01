@@ -117,7 +117,8 @@ BEGIN
     LTEXT           "",IDC_STATIC_PAGE_SUBTITLE,8,20,260,10
     LTEXT           "",IDC_STATIC_CONFIG_LABEL,8,38,32,10
     COMBOBOX        IDC_COMBO_CFGS,44,34,118,80,CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | CBS_SORT | WS_VSCROLL | WS_TABSTOP
-    PUSHBUTTON      "",IDC_BUTTON_SAVE_PROFILE,166,34,52,16
+    PUSHBUTTON      "",IDC_BUTTON_SAVE_PROFILE_ONLY,128,34,48,16,NOT WS_VISIBLE
+    PUSHBUTTON      "",IDC_BUTTON_SAVE_PROFILE,176,34,52,16
     PUSHBUTTON      "",IDC_BUTTON_PROFILE_MENU,222,34,52,16
     GROUPBOX        "",IDC_STATIC_PROXY_GROUP,8,52,274,95
     LTEXT           "",IDC_STATIC_UPSTREAM_HINT,18,64,254,20,SS_NOPREFIX
@@ -306,8 +307,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,5,1,0
- PRODUCTVERSION 1,5,1,0
+ FILEVERSION 1,5,2,0
+ PRODUCTVERSION 1,5,2,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -323,11 +324,11 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "FileDescription", "ProxyLane"
-            VALUE "FileVersion", "1.5.1.0"
+            VALUE "FileVersion", "1.5.2.0"
             VALUE "InternalName", "ProxyLane"
             VALUE "LegalCopyright", "Copyright (C) 2026 ProxyLane contributors"
             VALUE "ProductName", "ProxyLane"
-            VALUE "ProductVersion", "1.5.1.0"
+            VALUE "ProductVersion", "1.5.2.0"
         END
     END
     BLOCK "VarFileInfo"

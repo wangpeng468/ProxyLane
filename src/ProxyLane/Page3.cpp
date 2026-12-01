@@ -22,6 +22,15 @@
 #include "../ProxyLaneHook/ProcessCreationRecording.h"
 #include "../ProxyLaneHook/ProcessCreationSnapshot.h"
 #include "ScopedProcessSuspension.h"
+#include "ProcessTreeProjection.h"
+#include "ConfigStorage.h"
+#include "../ProxyLaneHook/ProxyEnvironment.h"
+
+#ifndef PROXYLANE_TIMEZONE_CACHE_LIFETIME_MS
+#define PROXYLANE_TIMEZONE_CACHE_LIFETIME_MS (30UL * 60 * 1000)
+#endif
+#include "vmess\CoreSidecar.h"
+#include "vmess\LatencyProbe.h"
 
 #include "..\ProxyLaneHook\ProxyModule.h"
 
@@ -48,6 +57,7 @@ using namespace std;
 #include <vector>
 #include <algorithm>
 #include "Page1.h"
+#include "TimezoneCatalog.h"
 
 // 由 Page1.cpp 定义的子进程注入过滤运行时快照
 struct ChildInjectFilterSnapshot
@@ -59,6 +69,40 @@ struct ChildInjectFilterSnapshot
 extern ChildInjectFilterSnapshot g_ChildInjectFilter;
 extern CCriticalSection g_childFilterLock;
 
+struct TimezoneProbeCompletion
+{
+	DWORD language = PROXY_LANGUAGE_SYSTEM;
+	ULONG generation = 0;
+	ULONGLONG routeRevision = 0;
+	ProxyTimezonePayload payload = {};
+	CString display;
+	CString routeKey;
+};
+
+static CString TimezoneRouteKey(const CString& profile, const CString& node, const ProxyInfo& proxy, const ProxyChain& chain)
+{
+	CString key;
+	key.Format(L"%d:%s%d:%s", profile.GetLength(), static_cast<LPCTSTR>(profile),
+		node.GetLength(), static_cast<LPCTSTR>(node));
+	if (!node.IsEmpty()) return key; // Managed core identity already includes the selected node and its configuration.
+	auto appendHop = [&key](const ProxyInfo& hop) {
+		const char* fields[] = {hop.strProxyType.szbuf, hop.strProxyHost.szbuf,
+			hop.strProxyUser.szbuf, hop.strProxyPass.szbuf, hop.strTransportPsk.szbuf,
+			hop.strSshKeyFile.szbuf, hop.strSshKeyDigest.szbuf, hop.dohUrl.szbuf, hop.dohBootstrap.szbuf};
+		CString part;
+		part.Format(L"|%d|%lu|%lu|%lu|%d", hop.nProxyPort, hop.reserved,
+			hop.sshAuth, hop.dohEnabled, hop.dohBlockIPv6);
+		key += part;
+		for (const char* field : fields)
+		{
+			part.Format(L"%zu:%hs", strlen(field), field);
+			key += part;
+		}
+	};
+	if (chain.empty()) appendHop(proxy);
+	else for (const ProxyInfo& hop : chain) appendHop(hop);
+	return key;
+}
 
 using namespace ATL;
 
@@ -179,6 +223,53 @@ BEGIN_MESSAGE_MAP(CWindowFinderButton, CModernButton)
 	ON_WM_KEYDOWN()
 	ON_WM_SETCURSOR()
 END_MESSAGE_MAP()
+
+BEGIN_MESSAGE_MAP(CProcessLoadingIndicator, CWnd)
+	ON_WM_PAINT()
+	ON_WM_ERASEBKGND()
+END_MESSAGE_MAP()
+
+BOOL CProcessLoadingIndicator::Create(CWnd* parent, UINT id)
+{
+	return CreateEx(0, AfxRegisterWndClass(CS_HREDRAW | CS_VREDRAW, ::LoadCursor(NULL, IDC_ARROW),
+		static_cast<HBRUSH>(::GetStockObject(NULL_BRUSH)), NULL), _T(""),
+		WS_CHILD | WS_CLIPSIBLINGS, CRect(0, 0, 0, 0), parent, id);
+}
+
+void CProcessLoadingIndicator::SetAngle(float angle)
+{
+	m_angle = angle;
+}
+
+BOOL CProcessLoadingIndicator::OnEraseBkgnd(CDC*)
+{
+	return TRUE;
+}
+
+void CProcessLoadingIndicator::OnPaint()
+{
+	CPaintDC dc(this);
+	CRect client;
+	GetClientRect(&client);
+	CDC buffer;
+	buffer.CreateCompatibleDC(&dc);
+	CBitmap bitmap;
+	bitmap.CreateCompatibleBitmap(&dc, client.Width(), client.Height());
+	CBitmap* oldBitmap = buffer.SelectObject(&bitmap);
+	buffer.FillSolidRect(client, UiTheme::PageBackground());
+	const int side = min(client.Width(), client.Height());
+	CRect spinner(0, 0, side, side);
+	spinner.OffsetRect((client.Width() - side) / 2, (client.Height() - side) / 2);
+	CPen trackPen(PS_SOLID, 1, RGB(205, 214, 226));
+	CPen* oldPen = buffer.SelectObject(&trackPen);
+	CBrush* oldBrush = static_cast<CBrush*>(buffer.SelectStockObject(NULL_BRUSH));
+	buffer.Ellipse(spinner);
+	buffer.SelectObject(oldPen);
+	buffer.SelectObject(oldBrush);
+	UiTheme::DrawSpinner(buffer.m_hDC, spinner, UiTheme::Accent(), m_angle, 2.0f);
+	dc.BitBlt(client.left, client.top, client.Width(), client.Height(), &buffer, 0, 0, SRCCOPY);
+	buffer.SelectObject(oldBitmap);
+}
 
 void CWindowFinderButton::DrawItem(LPDRAWITEMSTRUCT info)
 {
@@ -472,6 +563,30 @@ void CPage3::OnHookWsock(LPHookWSockResult)
 	// The pipe server updates the shared registry before notifying observers.
 }
 
+BOOL CPage3::IsProcessHooked(DWORD dwPid) const
+{
+	if (!dwPid || !m_processRegistry)
+		return FALSE;
+	std::vector<HookProcessIdentityInfo> identities(64);
+	for (int attempt = 0; attempt < 8; ++attempt)
+	{
+		const DWORD count = m_processRegistry->SnapshotHooked(&identities[0],
+			static_cast<DWORD>(identities.size()));
+		if (count <= identities.size())
+		{
+			identities.resize(count);
+			for (size_t i = 0; i < identities.size(); ++i)
+			{
+				if (identities[i].dwProcessId == dwPid)
+					return TRUE;
+			}
+			return FALSE;
+		}
+		identities.resize(static_cast<size_t>(count) + 64);
+	}
+	return FALSE;
+}
+
 BOOL CPage3::GetRunningHookedProcesses(std::vector<_myPROCESSINFO>& processes)
 {
 	processes.clear();
@@ -700,7 +815,7 @@ CPage3::CPage3(CWnd* pParent /*=NULL*/)
 	, m_launchedProcessTime(0)
 	, m_launchSelectionTick(0)
 	, m_processRegistry(NULL)
-	, m_processesExpanded(FALSE)
+	, m_processesExpanded(TRUE)
 	, m_recentLoad(NULL)
 	, m_recentConsumed(TRUE)
 	, m_recentReadFailed(FALSE)
@@ -713,6 +828,14 @@ CPage3::CPage3(CWnd* pParent /*=NULL*/)
 
 CPage3::~CPage3()
 {
+	if (m_timezoneProbeThread.joinable())
+		m_timezoneProbeThread.join();
+	CancelLatencyProbe();
+	if (m_latencyTestProxy)
+	{
+		ReleaseGlobalProxyInstance();
+		m_latencyTestProxy = NULL;
+	}
 	ClearWindowFinderHighlight();
 	if (m_recentLoad) m_recentLoad->Release();
 	RecentApplications::ReleaseIcons(m_recentEntries);
@@ -782,9 +905,69 @@ BOOL CPage3::OnInitDialog()
  m_processSearch.SendMessage(EM_SETCUEBANNER, TRUE, (LPARAM)(LPCWSTR)Localization::Get(L"process.filter_short"));
  m_onlyHooked.Create(Localization::Get(L"process.only_hooked"), WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, CRect(), this, 0x2411);
  m_onlyHooked.SetFont(&m_uiFont);
+ m_onlyHooked.SetCheck(BST_CHECKED);
  m_filterEmpty.Create(Localization::Get(L"process.no_match"), WS_CHILD | SS_CENTER, CRect(), this, 0x2413);
  m_filterEmpty.SetFont(&m_uiFont);
-	SetProcessesExpanded(FALSE);
+ m_quickProfileLabel.Create(Localization::Get(L"page3.quick_profile"), WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX, CRect(), this, 0x2414);
+ m_quickProfileLabel.SetFont(&m_uiFont);
+ m_quickProfileCombo.Create(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, CRect(), this, 0x2415);
+ m_quickProfileCombo.SetFont(&m_uiFont);
+ m_quickNodeCombo.Create(WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, CRect(), this, 0x2416);
+ m_quickNodeCombo.SetFont(&m_uiFont);
+ m_quickNodeCombo.SetItemHeight(-1, UiTheme::ScaleForWindow(m_hWnd, 22));
+ m_quickNodeCombo.SetItemHeight(0, UiTheme::ScaleForWindow(m_hWnd, 34));
+ m_btnLatencyProbe.Create(_T(""), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, CRect(), this, 0x2417);
+ m_btnLatencyProbe.SetFont(&m_uiFont, FALSE);
+ m_btnLatencyProbe.SetVisualStyle(CModernButton::STYLE_GHOST);
+ m_btnLatencyProbe.SetIcon(CModernButton::ICON_GAUGE);
+ m_btnLatencyProbe.SetBackdropColor(UiTheme::Surface());
+ m_timezoneStatus.Create(_T(""), WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX,
+  CRect(), this, 0x2427);
+ m_timezoneStatus.SetFont(&m_uiFont);
+ m_timezoneModeCombo.Create(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+  CRect(), this, 0x2428);
+ m_timezoneModeCombo.SetFont(&m_uiFont);
+ m_timezoneModeCombo.AddString(Localization::Get(L"timezone.mode_off"));
+ m_timezoneModeCombo.AddString(Localization::Get(L"timezone.mode_auto"));
+ m_timezoneModeCombo.AddString(Localization::Get(L"timezone.mode_manual"));
+	m_timezoneKeyCombo.Create(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+  CRect(), this, 0x2429);
+ m_timezoneKeyCombo.SetFont(&m_uiFont);
+ m_timezoneModeCombo.SetItemHeight(-1, UiTheme::ScaleForWindow(m_hWnd, 20));
+ m_timezoneKeyCombo.SetItemHeight(-1, UiTheme::ScaleForWindow(m_hWnd, 20));
+	m_btnTimezoneRefresh.Create(Localization::Get(L"timezone.refresh"),
+		WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, CRect(), this, 0x242A);
+	m_btnTimezoneRefresh.SetFont(&m_uiFont, FALSE);
+	m_btnTimezoneRefresh.SetVisualStyle(CModernButton::STYLE_GHOST);
+	m_btnTimezoneRefresh.SetBackdropColor(UiTheme::Surface());
+ m_languageStatus.Create(_T(""), WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX,
+  CRect(), this, 0x2430);
+ m_languageStatus.SetFont(&m_uiFont);
+ const DWORD languageComboStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+  CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS;
+ m_languageModeCombo.Create(languageComboStyle, CRect(), this, 0x2431);
+ m_languageTagCombo.Create(languageComboStyle, CRect(), this, 0x2432);
+ for (CSoftCombo* combo : {&m_languageModeCombo, &m_languageTagCombo})
+ {
+  combo->SetFont(&m_uiFont);
+  combo->SetItemHeight(-1, UiTheme::ScaleForWindow(m_hWnd, 20));
+ }
+ m_languageModeCombo.AddString(Localization::Get(L"timezone.mode_off"));
+ m_languageModeCombo.AddString(Localization::Get(L"process_language.mode_auto"));
+ m_languageModeCombo.AddString(Localization::Get(L"process_language.mode_manual"));
+ m_languageTagCombo.AddString(L"\x7B80\x4F53\x4E2D\x6587");
+ m_languageTagCombo.AddString(L"English (US)");
+ m_btnLanguageRefresh.Create(Localization::Get(L"timezone.refresh"),
+  WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, CRect(), this, 0x2433);
+ m_btnLanguageRefresh.SetFont(&m_uiFont, FALSE);
+ m_btnLanguageRefresh.SetVisualStyle(CModernButton::STYLE_GHOST);
+ m_btnLanguageRefresh.SetBackdropColor(UiTheme::Surface());
+ PopulateTimezoneKeys();
+ RefreshTimezoneControls();
+ m_processLoadingIndicator.Create(this, 0x2418);
+ m_processLoadingIndicator.SetAngle(0.0f);
+ RefreshQuickProfileCombo();
+	SetProcessesExpanded(TRUE);
 	if (m_windowFinderToolTip.Create(this, TTS_ALWAYSTIP | TTS_NOPREFIX))
 	{
 		m_windowFinderToolTip.AddTool(
@@ -792,6 +975,17 @@ BOOL CPage3::OnInitDialog()
 			Localization::Get(_T("page3.finder_tip")));
 		m_windowFinderToolTip.SetMaxTipWidth(UiTheme::ScaleForWindow(m_hWnd, 320));
 		m_windowFinderToolTip.AddTool(&m_processSearch, Localization::Get(L"process.filter"));
+		m_windowFinderToolTip.AddTool(&m_btnLatencyProbe, _T("延迟测速"));
+		m_windowFinderToolTip.AddTool(&m_languageModeCombo,
+			Localization::Get(L"process_language.hint"));
+		m_windowFinderToolTip.AddTool(&m_languageTagCombo,
+			Localization::Get(L"process_language.hint"));
+		m_windowFinderToolTip.AddTool(&m_timezoneModeCombo,
+			Localization::Get(L"timezone.new_process_hint"));
+		m_windowFinderToolTip.AddTool(&m_timezoneKeyCombo,
+			Localization::Get(L"timezone.new_process_hint"));
+		m_windowFinderToolTip.AddTool(&m_btnTimezoneRefresh,
+			Localization::Get(L"timezone.new_process_hint"));
 	}
 	// 资源模板为兼容旧版本仍可能带有单选样式，初始化时统一启用多选。
 	// Clip the list background against the overlaid empty-results label.
@@ -865,6 +1059,12 @@ static AppLaunchResult LaunchElevatedAndProxy(
 	{
 		return APP_LAUNCH_INVALID_TARGET;
 	}
+	std::wstring elevatedCommandLine(commandLine);
+	if (!BrowserLaunchWatch::EnsureElevatedBrowserLaunchSwitch(targetPath, elevatedCommandLine) ||
+		elevatedCommandLine.size() >= PROXYLANE_ELEVATED_COMMAND_CCH)
+	{
+		return APP_LAUNCH_INVALID_TARGET;
+	}
 
 	IProxyReceptionCentre* receptionCentre = NULL;
 	char pipeName[PROXYLANE_ELEVATED_PIPE_CCH] = { 0 };
@@ -878,7 +1078,7 @@ static AppLaunchResult LaunchElevatedAndProxy(
 	const WCHAR* wideFields[] =
 	{
 		targetPath,
-		commandLine,
+		elevatedCommandLine.c_str(),
 		workingDirectory ? workingDirectory : L""
 	};
 	std::vector<BYTE> utf8Fields[_countof(wideFields)];
@@ -1055,6 +1255,8 @@ BOOL CPage3::PreTranslateMessage(MSG* message)
 {
 	if (message && message->message == WM_LBUTTONDOWN && message->hwnd != m_launchPanel.GetSafeHwnd())
 		m_launchPanel.FinishOrganizing();
+	if (message && m_quickNodeCombo.HandleDropdownListMouseMessage(*message))
+		return TRUE;
 	if (message && m_windowFinderToolTip.GetSafeHwnd())
 		m_windowFinderToolTip.RelayEvent(message);
 
@@ -1159,6 +1361,19 @@ BOOL CPage3::SelectFirstProcessByNamePrefix(const CString& prefix)
 BEGIN_MESSAGE_MAP(CPage3, CModernDialog)
  ON_EN_CHANGE(0x2410, &CPage3::OnProcessFilterChanged)
  ON_BN_CLICKED(0x2411, &CPage3::OnProcessFilterChanged)
+ ON_CBN_DROPDOWN(0x2415, &CPage3::OnQuickProfileDropdown)
+ ON_CBN_SELCHANGE(0x2415, &CPage3::OnQuickProfileSelChange)
+ ON_CBN_DROPDOWN(0x2416, &CPage3::OnQuickNodeDropdown)
+ ON_CBN_SELCHANGE(0x2416, &CPage3::OnQuickNodeSelChange)
+ ON_BN_CLICKED(0x2417, &CPage3::OnLatencyProbeClicked)
+	ON_CBN_SELCHANGE(0x2428, &CPage3::OnTimezoneModeSelChange)
+	ON_CBN_SELCHANGE(0x2429, &CPage3::OnTimezoneKeySelChange)
+	ON_BN_CLICKED(0x242A, &CPage3::OnTimezoneRefreshClicked)
+	ON_MESSAGE(WM_TIMEZONE_PROBE_RESULT, &CPage3::OnTimezoneProbeResult)
+	ON_MESSAGE(WM_LANGUAGE_PROBE_EXPIRED, &CPage3::OnLanguageProbeExpired)
+	ON_CBN_SELCHANGE(0x2431, &CPage3::OnLanguageSelectionChanged)
+	ON_CBN_SELCHANGE(0x2432, &CPage3::OnLanguageSelectionChanged)
+	ON_BN_CLICKED(0x2433, &CPage3::OnLanguageRefreshClicked)
 	ON_WM_SHOWWINDOW()
 	ON_WM_DESTROY()
 	ON_MESSAGE(WM_PROCESS_LIST_REQUEST, &CPage3::OnProcessListRequest)
@@ -1169,6 +1384,7 @@ BEGIN_MESSAGE_MAP(CPage3, CModernDialog)
 	ON_BN_CLICKED(IDC_SELECT_APP, &CPage3::OnBnClickedSelectApp)
 	ON_BN_CLICKED(IDC_TERMINATE_PROCESS, &CPage3::OnBnClickedTerminateProcess)
 	ON_NOTIFY(LVN_ITEMCHANGED, IDC_PSLIST, &CPage3::OnProcessSelectionChanged)
+	ON_NOTIFY(NM_CLICK, IDC_PSLIST, &CPage3::OnProcessListClick)
 	ON_NOTIFY(LVN_COLUMNCLICK, IDC_PSLIST, &CPage3::OnLvnColumnClickProcessList)
 	ON_NOTIFY(NM_CUSTOMDRAW, IDC_PSLIST, &CPage3::OnNMCustomdrawProcessList)
 	ON_MESSAGE(WM_LAUNCH_PANEL_TILE, &CPage3::OnLaunchPanelTile)
@@ -1183,6 +1399,8 @@ BEGIN_MESSAGE_MAP(CPage3, CModernDialog)
 	ON_MESSAGE(WM_WINDOW_FINDER_UPDATE, &CPage3::OnWindowFinderUpdate)
 	ON_MESSAGE(WM_WINDOW_FINDER_COMPLETE, &CPage3::OnWindowFinderComplete)
 	ON_MESSAGE(WM_WINDOW_FINDER_CANCEL, &CPage3::OnWindowFinderCancel)
+	ON_MESSAGE(WM_LATENCY_PROGRESS, &CPage3::OnLatencyProgress)
+	ON_MESSAGE(WM_NODE_LATENCY_REFRESH, &CPage3::OnLatencyRefresh)
 	ON_WM_TIMER()
 END_MESSAGE_MAP()
 
@@ -1193,6 +1411,563 @@ void CPage3::OnSize(UINT nType, int cx, int cy)
 {
 	CModernDialog::OnSize(nType, cx, cy);
 	LayoutProcessPage();
+}
+
+void CPage3::LayoutQuickProfileControls()
+{
+	if (!GetSafeHwnd() || !m_quickProfileCombo.GetSafeHwnd())
+		return;
+	CRect rcClient;
+	GetClientRect(&rcClient);
+	if (rcClient.Width() <= 0 || rcClient.Height() <= 0)
+		return;
+
+	const int margin = UiTheme::ScaleForWindow(m_hWnd, 8);
+	const int gap = UiTheme::ScaleForWindow(m_hWnd, 6);
+	const int comboHeight = UiTheme::ScaleForWindow(m_hWnd, 28);
+	const int comboTop = UiTheme::ScaleForWindow(m_hWnd, 8);
+	const bool showNodeCombo = m_quickNodeCombo.GetSafeHwnd() && (m_quickNodeCombo.GetStyle() & WS_VISIBLE) != 0;
+	const int latencyButtonSize = UiTheme::ScaleForWindow(m_hWnd, 28);
+	const int comboRight = rcClient.right - margin - (showNodeCombo ? latencyButtonSize + gap : 0);
+	if (m_btnLatencyProbe.GetSafeHwnd())
+	{
+		m_btnLatencyProbe.ShowWindow(showNodeCombo ? SW_SHOWNA : SW_HIDE);
+		m_btnLatencyProbe.EnableWindow(showNodeCombo && m_quickNodeCombo.IsWindowEnabled());
+		if (showNodeCombo)
+			m_btnLatencyProbe.MoveWindow(rcClient.right - margin - latencyButtonSize, comboTop, latencyButtonSize, comboHeight);
+	}
+
+	int leftmostControl = comboRight;
+	if (showNodeCombo)
+	{
+		const int totalWidth = min(UiTheme::ScaleForWindow(m_hWnd, 480),
+			max(UiTheme::ScaleForWindow(m_hWnd, 300), rcClient.Width() * 62 / 100));
+		const int profileWidth = max(UiTheme::ScaleForWindow(m_hWnd, 88), (totalWidth - gap) / 3);
+		const int nodeWidth = totalWidth - gap - profileWidth;
+		const int nodeLeft = comboRight - nodeWidth;
+		const int profileLeft = nodeLeft - gap - profileWidth;
+
+		m_quickProfileCombo.MoveWindow(profileLeft, comboTop, profileWidth, UiTheme::ScaleForWindow(m_hWnd, 240));
+		m_quickProfileCombo.SetItemHeight(-1, UiTheme::ScaleForWindow(m_hWnd, 22));
+		m_quickProfileCombo.SetDroppedWidth(max(profileWidth, UiTheme::ScaleForWindow(m_hWnd, 280)));
+
+		CRect nodeScreen(nodeLeft, comboTop, nodeLeft + nodeWidth, comboTop + comboHeight);
+		ClientToScreen(&nodeScreen);
+		int maxDropHeight = UiTheme::ScaleForWindow(m_hWnd, 360);
+		if (CWnd* root = GetAncestor(GA_ROOT))
+		{
+			CRect rootClient;
+			root->GetClientRect(&rootClient);
+			root->ClientToScreen(&rootClient);
+			maxDropHeight = max(UiTheme::ScaleForWindow(m_hWnd, 100),
+				static_cast<int>(rootClient.bottom - nodeScreen.bottom - margin));
+		}
+
+		const int rowHeight = UiTheme::ScaleForWindow(m_hWnd, 34);
+		const int maxVisibleRows = max(3, (maxDropHeight - UiTheme::ScaleForWindow(m_hWnd, 4)) / max(1, rowHeight));
+		m_quickNodeCombo.MoveWindow(nodeLeft, comboTop, nodeWidth, comboHeight + maxDropHeight);
+		m_quickNodeCombo.SetItemHeight(-1, UiTheme::ScaleForWindow(m_hWnd, 22));
+		m_quickNodeCombo.SetItemHeight(0, rowHeight);
+#ifndef CB_SETMINVISIBLE
+#define CB_SETMINVISIBLE 0x1701
+#endif
+		m_quickNodeCombo.SendMessage(CB_SETMINVISIBLE, static_cast<WPARAM>(maxVisibleRows), 0);
+		m_quickNodeCombo.SetDroppedWidth(max(nodeWidth, UiTheme::ScaleForWindow(m_hWnd, 340)));
+		leftmostControl = profileLeft;
+	}
+	else
+	{
+		const int comboWidth = min(UiTheme::ScaleForWindow(m_hWnd, 230),
+			max(UiTheme::ScaleForWindow(m_hWnd, 150), rcClient.Width() / 3));
+		const int comboLeft = comboRight - comboWidth;
+		m_quickProfileCombo.MoveWindow(comboLeft, comboTop, comboWidth, UiTheme::ScaleForWindow(m_hWnd, 240));
+		m_quickProfileCombo.SetItemHeight(-1, UiTheme::ScaleForWindow(m_hWnd, 22));
+		m_quickProfileCombo.SetDroppedWidth(max(comboWidth, UiTheme::ScaleForWindow(m_hWnd, 280)));
+		leftmostControl = comboLeft;
+	}
+
+	int reservedLeft = leftmostControl - UiTheme::ScaleForWindow(m_hWnd, 10);
+	if (m_quickProfileLabel.GetSafeHwnd())
+	{
+		CString labelText;
+		m_quickProfileLabel.GetWindowText(labelText);
+		CClientDC dc(&m_quickProfileLabel);
+		CFont* oldFont = dc.SelectObject(&m_uiFont);
+		const int labelWidth = dc.GetTextExtent(labelText).cx + UiTheme::ScaleForWindow(m_hWnd, 8);
+		dc.SelectObject(oldFont);
+		const int labelLeft = leftmostControl - gap - labelWidth;
+		const BOOL showLabel = labelLeft > UiTheme::ScaleForWindow(m_hWnd, 160);
+		m_quickProfileLabel.ShowWindow(showLabel ? SW_SHOWNA : SW_HIDE);
+		if (showLabel)
+		{
+			m_quickProfileLabel.MoveWindow(labelLeft, comboTop, labelWidth, comboHeight);
+			reservedLeft = labelLeft - UiTheme::ScaleForWindow(m_hWnd, 10);
+		}
+	}
+
+	if (CWnd* title = GetDlgItem(IDC_STATIC_PAGE_TITLE))
+	{
+		CRect titleRect;
+		title->GetWindowRect(&titleRect);
+		ScreenToClient(&titleRect);
+		const int maxTitleWidth = max(UiTheme::ScaleForWindow(m_hWnd, 80), reservedLeft - titleRect.left);
+		if (titleRect.Width() > maxTitleWidth)
+			title->MoveWindow(titleRect.left, titleRect.top, maxTitleWidth, titleRect.Height());
+	}
+}
+
+void CPage3::PopulateTimezoneKeys()
+{
+	if (!m_timezoneKeyCombo.GetSafeHwnd())
+		return;
+	m_timezoneKeyCombo.ResetContent();
+	m_timezoneKeys.clear();
+	struct TimezoneItem
+	{
+		CString key;
+		CString display;
+		LONG bias = 0;
+		DWORD registryOrder = 0;
+	};
+	std::vector<TimezoneItem> items;
+	HKEY root = NULL;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+		L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones", 0,
+		KEY_ENUMERATE_SUB_KEYS, &root) != ERROR_SUCCESS)
+		return;
+	using ConvertTime = BOOL (WINAPI*)(const DYNAMIC_TIME_ZONE_INFORMATION*, const SYSTEMTIME*, LPSYSTEMTIME);
+	const auto convertTime = reinterpret_cast<ConvertTime>(
+		GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SystemTimeToTzSpecificLocalTimeEx"));
+	SYSTEMTIME utc = {};
+	FILETIME utcFile = {};
+	GetSystemTime(&utc);
+	SystemTimeToFileTime(&utc, &utcFile);
+	const ULONGLONG utcTicks = (static_cast<ULONGLONG>(utcFile.dwHighDateTime) << 32) | utcFile.dwLowDateTime;
+	for (DWORD index = 0;; ++index)
+	{
+		WCHAR name[128] = {};
+		DWORD length = _countof(name);
+		if (RegEnumKeyExW(root, index, name, &length, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
+			break;
+		HKEY zone = NULL;
+		CString path = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\";
+		path += name;
+		TimezoneItem item;
+		item.key = name;
+		item.display = name;
+		item.registryOrder = index;
+		if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE, &zone) == ERROR_SUCCESS)
+		{
+			WCHAR value[256] = {};
+			DWORD type = 0;
+			DWORD bytes = sizeof(value);
+			if (RegQueryValueExW(zone, L"Display", NULL, &type,
+				reinterpret_cast<LPBYTE>(value), &bytes) == ERROR_SUCCESS &&
+				type == REG_SZ && value[0])
+				item.display = value;
+
+			struct TziData
+			{
+				LONG bias;
+				LONG standardBias;
+				LONG daylightBias;
+				SYSTEMTIME standardDate;
+				SYSTEMTIME daylightDate;
+			};
+			TziData tzi = {};
+			bytes = sizeof(tzi);
+			if (RegQueryValueExW(zone, L"TZI", NULL, &type,
+				reinterpret_cast<LPBYTE>(&tzi), &bytes) == ERROR_SUCCESS &&
+				type == REG_BINARY && bytes >= sizeof(tzi))
+			{
+				item.bias = tzi.bias + tzi.standardBias;
+				DYNAMIC_TIME_ZONE_INFORMATION zone = {};
+				zone.Bias = tzi.bias;
+				zone.StandardBias = tzi.standardBias;
+				zone.DaylightBias = tzi.daylightBias;
+				zone.StandardDate = tzi.standardDate;
+				zone.DaylightDate = tzi.daylightDate;
+				wcsncpy_s(zone.TimeZoneKeyName, name, _TRUNCATE);
+				SYSTEMTIME local = {};
+				FILETIME localFile = {};
+				if (convertTime && convertTime(&zone, &utc, &local) && SystemTimeToFileTime(&local, &localFile))
+				{
+					const ULONGLONG localTicks = (static_cast<ULONGLONG>(localFile.dwHighDateTime) << 32) | localFile.dwLowDateTime;
+					item.bias = static_cast<LONG>((static_cast<LONGLONG>(utcTicks) -
+						static_cast<LONGLONG>(localTicks)) / (60LL * 10000000));
+				}
+			}
+			RegCloseKey(zone);
+		}
+		items.push_back(item);
+	}
+	RegCloseKey(root);
+
+	// Bias is minutes west of UTC. Sort by the offset currently in effect.
+	std::sort(items.begin(), items.end(), [](const TimezoneItem& left, const TimezoneItem& right) {
+		if (left.bias != right.bias)
+			return left.bias > right.bias;
+		const int displayOrder = left.display.CompareNoCase(right.display);
+		if (displayOrder != 0)
+			return displayOrder < 0;
+		return left.registryOrder < right.registryOrder;
+	});
+	for (const TimezoneItem& item : items)
+	{
+		const CString iana = TimezoneCatalog::GetRepresentativeIana(item.key);
+		m_timezoneKeyCombo.AddString(iana.IsEmpty() ? item.display : item.display + L" [" + iana + L"]");
+		m_timezoneKeys.push_back(item.key);
+	}
+}
+
+void CPage3::RefreshTimezoneControls()
+{
+	if (!m_timezoneModeCombo.GetSafeHwnd())
+		return;
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings)
+		return;
+	const BOOL running = g_MainTab && g_MainTab->IsProxyRunning();
+	const CString profile = running ? g_MainTab->GetRunningProfileName() : settings->GetSelectedProfileName();
+	int mode = TIMEZONE_MODE_OFF;
+	CString key;
+	if (!settings->GetTimezoneForProfile(profile, mode, key))
+		mode = TIMEZONE_MODE_OFF;
+	m_syncingTimezone = TRUE;
+	m_timezoneModeCombo.SetCurSel(mode >= 0 && mode <= TIMEZONE_MODE_MANUAL ? mode : TIMEZONE_MODE_OFF);
+	int keySel = CB_ERR;
+	for (size_t i = 0; i < m_timezoneKeys.size(); ++i)
+		if (m_timezoneKeys[i].CompareNoCase(key) == 0)
+		{
+			keySel = static_cast<int>(i);
+			break;
+		}
+	m_timezoneKeyCombo.SetCurSel(keySel);
+	const bool showKey = mode == TIMEZONE_MODE_MANUAL;
+	const bool showRefresh = mode == TIMEZONE_MODE_AUTO && running;
+	const bool layoutChanged = (m_timezoneKeyCombo.GetStyle() & WS_VISIBLE) != (showKey ? WS_VISIBLE : 0) ||
+		(m_btnTimezoneRefresh.GetStyle() & WS_VISIBLE) != (showRefresh ? WS_VISIBLE : 0);
+	m_timezoneKeyCombo.ShowWindow(showKey ? SW_SHOWNA : SW_HIDE);
+	m_btnTimezoneRefresh.ShowWindow(showRefresh ? SW_SHOWNA : SW_HIDE);
+	CString system = Localization::Get(L"timezone.status_off");
+	ProxyTimezonePayload systemZone = {};
+	CString systemDisplay;
+	if (TimezoneCatalog::LoadSystem(systemZone) &&
+		TimezoneCatalog::GetDisplay(systemZone.timeZoneKeyName, systemDisplay))
+		system += L" (" + systemDisplay + L")";
+	CString status = system;
+	if (mode == TIMEZONE_MODE_MANUAL)
+	{
+		ProxyTimezonePayload manual = {};
+		if (keySel != CB_ERR && TimezoneCatalog::Load(key, manual))
+		{
+			CString display;
+			m_timezoneKeyCombo.GetLBText(keySel, display);
+			status.Format(Localization::Get(L"timezone.status_manual"), static_cast<LPCTSTR>(display));
+		}
+		else if (!key.IsEmpty())
+			status += Localization::Get(L"timezone.invalid_key");
+	}
+	else if (mode == TIMEZONE_MODE_AUTO)
+	{
+		if (!running)
+			status += Localization::Get(L"timezone.waiting");
+		else
+		{
+			if (!m_timezoneAutoStartedTick)
+				StartTimezoneProbe();
+			if (m_timezoneAutoReady)
+				status.Format(Localization::Get(L"timezone.status_auto_ready"),
+					static_cast<LPCTSTR>(m_timezoneAutoDisplay));
+			if (m_timezoneAutoDirect)
+				status += Localization::Get(L"timezone.direct");
+			else if (m_timezoneAutoFailed)
+				status += Localization::Get(L"timezone.status_auto_failed");
+			else if ((m_timezoneProbeRunning || !m_timezoneAutoStartedTick))
+				status += Localization::Get(L"timezone.status_auto");
+		}
+	}
+	m_timezoneStatus.ShowWindow(SW_SHOWNA);
+	m_timezoneStatus.SetWindowText(status);
+	m_syncingTimezone = FALSE;
+	RefreshLanguageControls();
+	if (layoutChanged && m_processLoadingIndicator.GetSafeHwnd()) LayoutProcessPage();
+}
+
+void CPage3::RefreshLanguageControls()
+{
+	if (!m_languageModeCombo.GetSafeHwnd() || !g_MainTab) return;
+	auto settings = g_MainTab->GetPage1();
+	if (!settings) return;
+	const bool running = g_MainTab->IsProxyRunning() != FALSE;
+	const CString profile = running ? g_MainTab->GetRunningProfileName() : settings->GetSelectedProfileName();
+	int mode = 0;
+	CString tag;
+	const BOOL available = settings->GetLanguageForProfile(profile, mode, tag);
+	m_syncingLanguage = TRUE;
+	m_languageModeCombo.EnableWindow(available);
+	m_languageModeCombo.SetCurSel(mode);
+	m_languageTagCombo.SetCurSel(tag == L"zh-CN" ? 0 : tag == L"en-US" ? 1 : -1);
+	const bool showTag = mode == 2;
+	const bool showRefresh = mode == 1 && running;
+	const bool layoutChanged = ((m_languageTagCombo.GetStyle() & WS_VISIBLE) != 0) != showTag ||
+		((m_btnLanguageRefresh.GetStyle() & WS_VISIBLE) != 0) != showRefresh;
+	m_languageTagCombo.ShowWindow(showTag ? SW_SHOWNA : SW_HIDE);
+	m_btnLanguageRefresh.ShowWindow(showRefresh ? SW_SHOWNA : SW_HIDE);
+	if (running && mode == 1 && !m_timezoneAutoStartedTick)
+		StartTimezoneProbe();
+	m_btnLanguageRefresh.EnableWindow(!m_timezoneAutoDirect && !m_timezoneProbeRunning);
+	const DWORD applied = running ? settings->GetProxyLanguage() : PROXY_LANGUAGE_SYSTEM;
+	CString status = Localization::Get(L"process_language.system");
+	if (applied || (mode == 2 && !tag.IsEmpty()))
+	{
+		CString name;
+		m_languageTagCombo.GetLBText(applied ? static_cast<int>(applied) - 1 : m_languageTagCombo.GetCurSel(), name);
+		status.Format(Localization::Get(mode == 1 ? L"process_language.status_auto" :
+			L"process_language.status_manual"), static_cast<LPCTSTR>(name));
+	}
+	if (mode == 1)
+	{
+		if (!running) status += Localization::Get(L"timezone.waiting");
+		else if (m_timezoneAutoDirect) status += Localization::Get(L"timezone.direct");
+		else if (m_timezoneProbeRunning) status += Localization::Get(L"timezone.status_auto");
+		else if (m_languageAutoFailed) status += Localization::Get(L"timezone.status_auto_failed");
+	}
+	else if (mode == 2 && tag.IsEmpty())
+		status += Localization::Get(L"process_language.choose");
+	m_languageStatus.SetWindowText(status);
+	m_syncingLanguage = FALSE;
+	if (layoutChanged && m_processLoadingIndicator.GetSafeHwnd()) LayoutProcessPage();
+}
+
+void CPage3::OnLanguageSelectionChanged()
+{
+	if (m_syncingLanguage || !g_MainTab) return;
+	auto settings = g_MainTab->GetPage1();
+	if (!settings) return;
+	const CString profile = g_MainTab->IsProxyRunning() ?
+		g_MainTab->GetRunningProfileName() : settings->GetSelectedProfileName();
+	int previous = 0;
+	CString tag;
+	if (!settings->GetLanguageForProfile(profile, previous, tag)) return;
+	const int mode = m_languageModeCombo.GetCurSel();
+	if (mode == 2)
+	{
+		const int selected = m_languageTagCombo.GetCurSel();
+		if (selected == 0) tag = L"zh-CN";
+		else if (selected == 1) tag = L"en-US";
+		else if (previous == 1 && tag.IsEmpty())
+		{
+			const DWORD applied = settings->GetProxyLanguage();
+			if (applied == PROXY_LANGUAGE_CHINESE) tag = L"zh-CN";
+			else if (applied == PROXY_LANGUAGE_ENGLISH) tag = L"en-US";
+		}
+	}
+	if (settings->SetLanguageForProfile(profile, mode, tag))
+		OnTimezoneRouteChanged();
+	else
+		RefreshLanguageControls();
+}
+
+void CPage3::OnLanguageRefreshClicked()
+{
+	if (m_languageModeCombo.GetCurSel() == 1) OnTimezoneRouteChanged(TRUE);
+}
+
+LRESULT CPage3::OnLanguageProbeExpired(WPARAM, LPARAM)
+{
+	if (m_languageModeCombo.GetCurSel() == 1 && !m_timezoneProbeRunning)
+	{
+		m_timezoneAutoStartedTick = 0;
+		RefreshTimezoneControls();
+	}
+	return 0;
+}
+
+void CPage3::OnTimezoneRouteChanged(BOOL forceProbe)
+{
+	++m_timezoneProbeGeneration;
+	m_timezoneForceProbe = forceProbe;
+	m_timezoneAutoStartedTick = 0;
+	m_timezoneAutoFailed = FALSE;
+	m_languageAutoFailed = FALSE;
+	m_timezoneAutoDirect = FALSE;
+	m_timezoneAutoReady = FALSE;
+	m_timezoneAutoDisplay.Empty();
+	RefreshTimezoneControls();
+}
+
+void CPage3::StartTimezoneProbe()
+{
+	if (!m_timezoneModeCombo.GetSafeHwnd()) return;
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings) return;
+	ProxyInfo routeProxy = {};
+	ProxyChain routeChain;
+	ULONGLONG routeRevision = 0;
+	if (!settings->GetRuntimeTimezoneRoute(routeProxy, routeChain, routeRevision)) return;
+	const CString profile = g_MainTab->GetRunningProfileName();
+	int timezoneMode = 0, languageMode = 0;
+	CString value;
+	settings->GetTimezoneForProfile(profile, timezoneMode, value);
+	settings->GetLanguageForProfile(profile, languageMode, value);
+	const bool wantZone = timezoneMode == TIMEZONE_MODE_AUTO;
+	const bool wantLanguage = languageMode == 1;
+	if (!wantZone && !wantLanguage) return;
+
+	const DWORD now = GetTickCount();
+	const CString routeKey = TimezoneRouteKey(g_MainTab->GetRunningRecentProfileId(),
+		settings->GetRunningTimezoneNode(), routeProxy, routeChain);
+	auto live = [now](DWORD until) { return static_cast<LONG>(until - now) > 0; };
+	m_timezoneProbeCache.erase(std::remove_if(m_timezoneProbeCache.begin(),
+		m_timezoneProbeCache.end(), [&](const TimezoneProbeCacheEntry& entry) {
+			return (!entry.payload.enabled || !live(entry.expiresTick)) &&
+				(!entry.language || !live(entry.languageExpiresTick));
+		}), m_timezoneProbeCache.end());
+	bool languageReady = false;
+	for (const auto& entry : m_timezoneProbeCache)
+	{
+		if (entry.routeKey != routeKey) continue;
+		if (wantZone && entry.payload.enabled && live(entry.expiresTick) &&
+			settings->SetRuntimeTimezonePayload(entry.payload))
+		{
+			m_timezoneAutoReady = TRUE;
+			m_timezoneAutoDisplay = entry.display;
+		}
+		if (wantLanguage && entry.language && live(entry.languageExpiresTick))
+		{
+			languageReady = settings->SetRuntimeLanguage(entry.language, entry.languageExpiresTick, routeRevision) != FALSE;
+		}
+		break;
+	}
+	if (wantZone && !m_timezoneAutoReady)
+		settings->ResetRuntimeTimezoneForRouteChange();
+	m_timezoneAutoDirect = routeProxy.GetProxyType() == PROXYTYPE_NOPROXY;
+	if (m_timezoneAutoDirect ||
+		((!wantZone || m_timezoneAutoReady) && (!wantLanguage || languageReady) && !m_timezoneForceProbe))
+	{
+		m_timezoneAutoStartedTick = now ? now : 1;
+		return;
+	}
+	if (m_timezoneProbeRunning) return;
+	m_timezoneAutoStartedTick = now ? now : 1;
+	m_timezoneProbeRunning = TRUE;
+	m_timezoneForceProbe = FALSE;
+	const ULONG generation = m_timezoneProbeGeneration;
+	HWND owner = m_hWnd;
+	m_timezoneProbeThread = std::thread([owner, generation, routeRevision, routeProxy, routeChain, routeKey, wantZone, wantLanguage]() {
+		TimezoneProbeCompletion* result = new TimezoneProbeCompletion();
+		result->generation = generation;
+		result->routeRevision = routeRevision;
+		result->routeKey = routeKey;
+		auto info = TimezoneProbe::QueryViaProxy(routeProxy, &routeChain, wantZone, wantLanguage);
+		result->language = info.language;
+		result->payload = info.zone;
+		if (info.zone.enabled)
+		{
+			CString display;
+			TimezoneCatalog::GetDisplay(info.zone.timeZoneKeyName, display);
+			result->display = info.iana + L" " + display;
+		}
+		if (!::PostMessage(owner, WM_TIMEZONE_PROBE_RESULT, 0, reinterpret_cast<LPARAM>(result)))
+			delete result;
+	});
+}
+
+LRESULT CPage3::OnTimezoneProbeResult(WPARAM, LPARAM lParam)
+{
+	std::unique_ptr<TimezoneProbeCompletion> result(reinterpret_cast<TimezoneProbeCompletion*>(lParam));
+	if (m_timezoneProbeThread.joinable()) m_timezoneProbeThread.join();
+	m_timezoneProbeRunning = FALSE;
+	auto settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!result || result->generation != m_timezoneProbeGeneration || !settings ||
+		!settings->IsRuntimeLanguageRouteCurrent(result->routeRevision))
+	{
+		RefreshTimezoneControls();
+		return 0;
+	}
+	const DWORD expires = GetTickCount() + PROXYLANE_TIMEZONE_CACHE_LIFETIME_MS;
+	if (result->payload.enabled || result->language)
+	{
+		auto entry = std::find_if(m_timezoneProbeCache.begin(), m_timezoneProbeCache.end(),
+			[&](const TimezoneProbeCacheEntry& value) { return value.routeKey == result->routeKey; });
+		if (entry == m_timezoneProbeCache.end())
+		{
+			m_timezoneProbeCache.emplace_back();
+			entry = m_timezoneProbeCache.end() - 1;
+			entry->routeKey = result->routeKey;
+		}
+		if (result->payload.enabled)
+		{
+			entry->payload = result->payload;
+			entry->display = result->display;
+			entry->expiresTick = expires;
+			if (settings && settings->SetRuntimeTimezonePayload(result->payload))
+			{
+				m_timezoneAutoReady = TRUE;
+				m_timezoneAutoDisplay = result->display;
+			}
+		}
+		if (result->language)
+		{
+			entry->language = result->language;
+			entry->languageExpiresTick = expires;
+			if (settings) settings->SetRuntimeLanguage(result->language, expires, result->routeRevision);
+		}
+	}
+	m_languageAutoFailed = !result->language;
+	m_timezoneAutoFailed = !result->payload.enabled;
+	if (m_timezoneAutoFailed && m_languageAutoFailed && g_MainTab)
+		g_MainTab->AddLogText(0, L"Exit geography probe failed on the configured proxy route.\r\n");
+	RefreshTimezoneControls();
+	return 0;
+}
+
+void CPage3::OnTimezoneModeSelChange()
+{
+	if (m_syncingTimezone)
+		return;
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings)
+		return;
+	const BOOL running = g_MainTab && g_MainTab->IsProxyRunning();
+	const CString profile = running ? g_MainTab->GetRunningProfileName() : settings->GetSelectedProfileName();
+	const int mode = max(TIMEZONE_MODE_OFF, min(TIMEZONE_MODE_MANUAL, m_timezoneModeCombo.GetCurSel()));
+	CString key;
+	int oldMode = TIMEZONE_MODE_OFF;
+	settings->GetTimezoneForProfile(profile, oldMode, key);
+	if (mode == TIMEZONE_MODE_MANUAL && key.IsEmpty())
+	{
+		ProxyTimezonePayload applied = {};
+		if ((running && settings->GetProxyTimezoneInfo(&applied) && applied.enabled) ||
+			TimezoneCatalog::LoadSystem(applied))
+			key = applied.timeZoneKeyName;
+	}
+	if (settings->SetTimezoneForProfile(profile, mode, key))
+		OnTimezoneRouteChanged();
+}
+
+void CPage3::OnTimezoneKeySelChange()
+{
+	if (m_syncingTimezone || m_timezoneModeCombo.GetCurSel() != TIMEZONE_MODE_MANUAL)
+		return;
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings || m_timezoneKeyCombo.GetCurSel() < 0)
+		return;
+	const BOOL running = g_MainTab && g_MainTab->IsProxyRunning();
+	const CString profile = running ? g_MainTab->GetRunningProfileName() : settings->GetSelectedProfileName();
+	const int keySel = m_timezoneKeyCombo.GetCurSel();
+	if (keySel < 0 || keySel >= static_cast<int>(m_timezoneKeys.size()))
+		return;
+	const CString key = m_timezoneKeys[static_cast<size_t>(keySel)];
+	if (settings->SetTimezoneForProfile(profile, TIMEZONE_MODE_MANUAL, key))
+		RefreshTimezoneControls();
+}
+
+void CPage3::OnTimezoneRefreshClicked()
+{
+	if (m_timezoneModeCombo.GetCurSel() == TIMEZONE_MODE_AUTO)
+		OnTimezoneRouteChanged(TRUE);
 }
 
 void CPage3::LayoutProcessPage()
@@ -1207,6 +1982,8 @@ void CPage3::LayoutProcessPage()
 	const int margin = UiTheme::ScaleForWindow(m_hWnd, 8);
 	const int gap = UiTheme::ScaleForWindow(m_hWnd, 6);
 	const int buttonHeight = UiTheme::ScaleForWindow(m_hWnd, 30);
+
+	LayoutQuickProfileControls();
 
 	auto textWidth = [this](CModernButton& button, int minimum)
 	{
@@ -1255,6 +2032,46 @@ void CPage3::LayoutProcessPage()
 		}
 		top = panel.bottom + UiTheme::ScaleForWindow(m_hWnd, 16);
 	}
+	if (m_timezoneStatus.GetSafeHwnd())
+	{
+		const int barHeight = UiTheme::ScaleForWindow(m_hWnd, 28);
+		const int modeWidth = UiTheme::ScaleForWindow(m_hWnd, 166);
+		int right = rcClient.right - margin;
+		if (m_timezoneKeyCombo.GetStyle() & WS_VISIBLE)
+		{
+			const int width = UiTheme::ScaleForWindow(m_hWnd, 220);
+			m_timezoneKeyCombo.MoveWindow(right - width, top, width, barHeight + UiTheme::ScaleForWindow(m_hWnd, 240));
+			right -= width + gap;
+		}
+		if (m_btnTimezoneRefresh.GetStyle() & WS_VISIBLE)
+		{
+			const int width = UiTheme::ScaleForWindow(m_hWnd, 66);
+			m_btnTimezoneRefresh.MoveWindow(right - width, top, width, barHeight);
+			right -= width + gap;
+		}
+		m_timezoneModeCombo.MoveWindow(right - modeWidth, top, modeWidth, barHeight + UiTheme::ScaleForWindow(m_hWnd, 160));
+		m_timezoneStatus.MoveWindow(margin, top, max(0, right - modeWidth - margin - gap), barHeight);
+		top += barHeight + UiTheme::ScaleForWindow(m_hWnd, 10);
+		if (m_languageStatus.GetSafeHwnd())
+		{
+			right = rcClient.right - margin;
+			if (m_languageTagCombo.GetStyle() & WS_VISIBLE)
+			{
+				const int width = UiTheme::ScaleForWindow(m_hWnd, 134);
+				m_languageTagCombo.MoveWindow(right - width, top, width, barHeight + UiTheme::ScaleForWindow(m_hWnd, 85));
+				right -= width + gap;
+			}
+			if (m_btnLanguageRefresh.GetStyle() & WS_VISIBLE)
+			{
+				const int width = UiTheme::ScaleForWindow(m_hWnd, 66);
+				m_btnLanguageRefresh.MoveWindow(right - width, top, width, barHeight);
+				right -= width + gap;
+			}
+			m_languageModeCombo.MoveWindow(right - modeWidth, top, modeWidth, barHeight + UiTheme::ScaleForWindow(m_hWnd, 110));
+			m_languageStatus.MoveWindow(margin, top, max(0, right - modeWidth - margin - gap), barHeight);
+			top += barHeight + UiTheme::ScaleForWindow(m_hWnd, 10);
+		}
+	}
 
 	// Process section: heading on the left, tools on the right.
 	auto compactWidth = [this](CWnd& control, int padding, int minimum) {
@@ -1272,6 +2089,7 @@ void CPage3::LayoutProcessPage()
 	const int injectWidth = compactWidth(m_btnInject, 20, 72);
 	const int terminateWidth = compactWidth(m_btnTerminate, 20, 72);
 	const int toolbarWidth = finderWidth + injectWidth + terminateWidth + gap * 2;
+	const int spinnerSize = UiTheme::ScaleForWindow(m_hWnd, 22);
 	const int headingWidth = compactWidth(m_processToggle, 20, 0);
 	const int onlyWidth = compactWidth(m_onlyHooked, 44, 0);
 	const int preferredSearchWidth = UiTheme::ScaleForWindow(m_hWnd, 120);
@@ -1294,10 +2112,23 @@ void CPage3::LayoutProcessPage()
 	}
 	if (!m_processesExpanded)
 		return;
-	int left = separateRow ? margin : rcClient.right - margin - toolbarWidth;
+	int left = separateRow ? margin + spinnerSize + gap : rcClient.right - margin - toolbarWidth;
 	int toolbarTop = top;
 	if (separateRow)
 		toolbarTop = top + buttonHeight + gap;
+	// Temporarily disabled while the process loading animation is being redesigned.
+	// if (m_processLoadingIndicator.GetSafeHwnd())
+	// {
+	// 	const BOOL showSpinner = m_processesExpanded && m_processLoading;
+	// 	m_processLoadingIndicator.ShowWindow(showSpinner ? SW_SHOWNA : SW_HIDE);
+	// 	if (showSpinner)
+	// 	{
+	// 		const int spinnerLeft = left - gap - spinnerSize;
+	// 		m_processLoadingIndicator.MoveWindow(spinnerLeft,
+	// 			toolbarTop + (buttonHeight - spinnerSize) / 2,
+	// 			spinnerSize, spinnerSize);
+	// 	}
+	// }
 	CWnd* buttons[] = { &m_btnWindowFinder, &m_btnInject, &m_btnTerminate };
 	const int widths[] = { finderWidth, injectWidth, terminateWidth };
 	for (int i = 0; i < _countof(buttons); ++i)
@@ -1331,6 +2162,38 @@ void CPage3::OnProcessSelectionChanged(NMHDR*, LRESULT* result)
 	if (m_btnTerminate.GetSafeHwnd())
 		m_btnTerminate.EnableWindow(!m_terminating && m_ListCtrl.GetSelectedCount() > 0);
 	*result = 0;
+}
+
+void CPage3::OnProcessListClick(NMHDR* notifyHeader, LRESULT* result)
+{
+	if (result) *result = 0;
+	if (m_applyingProcesses || m_sortState != PROCESS_SORT_NONE ||
+		!m_filterText.IsEmpty() || !notifyHeader) return;
+	const NMITEMACTIVATE* click = reinterpret_cast<const NMITEMACTIVATE*>(notifyHeader);
+	if (click->iItem < 0 || click->iSubItem != 1) return;
+	const DWORD pid = static_cast<DWORD>(m_ListCtrl.GetItemData(click->iItem));
+	if (!m_processTreeParents.count(pid)) return;
+	const auto process = m_processSortData.find(pid);
+	const auto prefix = m_processTreePrefixes.find(pid);
+	if (process == m_processSortData.end() || prefix == m_processTreePrefixes.end()) return;
+	CRect label;
+	if (!m_ListCtrl.GetSubItemRect(click->iItem, 1, LVIR_LABEL, label)) return;
+	const int glyphLeft = label.left + m_ListCtrl.GetStringWidth(prefix->second);
+	const int glyphWidth = max(UiTheme::ScaleForWindow(m_hWnd, 18), m_ListCtrl.GetStringWidth(_T("[+] ")));
+	if (click->ptAction.x < glyphLeft || click->ptAction.x >= glyphLeft + glyphWidth) return;
+	const auto collapsed = m_collapsedProcessNodes.find(pid);
+	if (collapsed != m_collapsedProcessNodes.end() &&
+		collapsed->second == process->second.startTimeValue)
+	{
+		m_collapsedProcessNodes.erase(collapsed);
+		m_expandedProcessNodes[pid] = process->second.startTimeValue;
+	}
+	else
+	{
+		m_expandedProcessNodes.erase(pid);
+		m_collapsedProcessNodes[pid] = process->second.startTimeValue;
+	}
+	BeginFilteredUpdate(true);
 }
 
 void CPage3::OnBnClickedTerminateProcess()
@@ -1536,6 +2399,7 @@ LRESULT CPage3::OnLaunchPanelShortcut(WPARAM, LPARAM parameter)
 
 void CPage3::RefreshLaunchPanel()
 {
+	RefreshQuickProfileCombo();
 	if (!m_launchPanel.GetSafeHwnd()) return;
 	const int oldPanelHeight = m_launchPanel.PreferredHeight();
 	const BOOL running = g_MainTab && g_MainTab->IsProxyRunning();
@@ -1748,6 +2612,15 @@ AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications
 {
 	m_launchInjectionError = ERROR_SUCCESS;
 	if (!g_MainTab || !g_MainTab->IsProxyRunning()) return APP_LAUNCH_CREATE_PROCESS_FAILED;
+	if (CPage1* page1 = g_MainTab->GetPage1())
+	{
+		CString gateReason;
+		if (page1->IsVmessCoreBlockingLaunch(&gateReason))
+		{
+			g_MainTab->ShowTransientStatus(gateReason, CStatusLabel::TONE_WARNING);
+			return APP_LAUNCH_CANCELLED;
+		}
+	}
 	const CString runningProfile = g_MainTab->GetRunningProfileName();
 	const CString runningIdentity = g_MainTab->GetRunningRecentProfileId();
 	RecentApplications::Entry entry = saved ? *saved : RecentApplications::FromApplication(app,
@@ -1777,6 +2650,8 @@ AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications
 		// Do not remember a wrapper or its source .lnk: future launches must target the app.
 		entry = RecentApplications::FromApplication(resolved, elevationMode == APP_LAUNCH_ELEVATION_FORCE_ADMIN);
 	}
+	if (!resolved.IsPackaged() && !ConfirmBrowserLaunchWithExistingInstances(resolved.path))
+		return APP_LAUNCH_CANCELLED;
 	const CString name = entry.app.name;
 	entry.app = resolved;
 	entry.app.icon = NULL;
@@ -1787,7 +2662,9 @@ AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications
 		LaunchAndProxyApp(resolved.path, arguments, TRUE, elevationMode, resolved.arguments, resolved.workingDirectory);
 	if (result == APP_LAUNCH_SUCCESS)
 	{
-		if (!runningIdentity.IsEmpty() && !RecentApplications::Store(runningProfile, RecentApplications::DefaultPath(), runningIdentity).Remember(entry))
+		const BOOL remembered = !runningIdentity.IsEmpty() &&
+			RecentApplications::Store(runningProfile, RecentApplications::DefaultPath(), runningIdentity).Remember(entry);
+		if (!runningIdentity.IsEmpty() && !remembered)
 		{
 			CString text;
 			text.Format(L"Failed to save recently launched application: error %lu.\r\n", GetLastError());
@@ -2011,6 +2888,71 @@ BrowserLaunchWatch::Observation CPage3::CaptureBrowserCandidates(LPCTSTR path, B
 	g_MainTab->AddLogText(0, Localization::Format(_T("browser_reuse.log_candidates"),
 		fullPath, static_cast<unsigned>(observation.candidates.size()), unreadable));
 	return observation;
+}
+
+BOOL CPage3::ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path)
+{
+	if (!BrowserLaunchWatch::Supported(path) || !g_MainTab || !g_MainTab->IsProxyRunning()) return TRUE;
+	TCHAR fullPath[MAX_PATH] = {};
+	const DWORD length = GetFullPathName(path, _countof(fullPath), fullPath, NULL);
+	if (!length || length >= _countof(fullPath))
+	{
+		MessageBox(Localization::Get(_T("browser_reuse.check_failed")),
+			Localization::Get(_T("browser_reuse.title")), MB_OK | MB_ICONWARNING);
+		return FALSE;
+	}
+	const auto hooked = [this](const BrowserLaunchWatch::Identity& identity) { return IsBrowserCandidateHooked(identity); };
+	std::vector<BrowserLaunchWatch::Instance> instances;
+	DWORD sessionId = 0;
+	const auto scan = [&]() -> BOOL {
+		ProxyProcessIdentity::Snapshot snapshot;
+		if (!ProxyProcessIdentity::QuerySnapshot(snapshot) || !snapshot.complete) return FALSE;
+		bool foundSession = false;
+		for (const auto& process : snapshot.processes)
+		{
+			if (process.pid == GetCurrentProcessId())
+			{
+				sessionId = process.sessionId;
+				foundSession = true;
+				break;
+			}
+		}
+		if (!foundSession) return FALSE;
+		unsigned unreadable = 0;
+		const auto nodes = ReadBrowserNodes(snapshot, fullPath, sessionId, &unreadable);
+		if (unreadable) return FALSE;
+		std::vector<BrowserLaunchWatch::Identity> roots;
+		for (const auto& instance : BrowserLaunchWatch::Instances(nodes))
+			roots.push_back(instance.main.identity);
+		instances = BrowserLaunchWatch::IncompleteInstances(nodes, roots, hooked);
+		return TRUE;
+	};
+	if (!scan())
+	{
+		MessageBox(Localization::Get(_T("browser_reuse.check_failed")),
+			Localization::Get(_T("browser_reuse.title")), MB_OK | MB_ICONWARNING);
+		return FALSE;
+	}
+	if (instances.empty()) return TRUE;
+	const TCHAR* separator = _tcsrchr(fullPath, _T('\\'));
+	const CString name(separator ? separator + 1 : fullPath);
+	const CString prompt = Localization::Format(_T("browser_reuse.prelaunch"),
+		static_cast<unsigned>(instances.size()), static_cast<LPCTSTR>(name), static_cast<LPCTSTR>(name));
+	if (MessageBox(prompt, Localization::Get(_T("browser_reuse.title")),
+		MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+	{
+		return FALSE;
+	}
+	if (!scan())
+	{
+		MessageBox(Localization::Get(_T("browser_reuse.check_failed")),
+			Localization::Get(_T("browser_reuse.title")), MB_OK | MB_ICONWARNING);
+		return FALSE;
+	}
+	if (instances.empty()) return TRUE;
+	MessageBox(Localization::Format(_T("browser_reuse.still_running"), static_cast<unsigned>(instances.size())),
+		Localization::Get(_T("browser_reuse.title")), MB_OK | MB_ICONWARNING);
+	return FALSE;
 }
 
 void CPage3::WatchBrowserLaunch(BrowserLaunchWatch::Observation observation,
@@ -2304,6 +3246,18 @@ BOOL CPage3::TrySelectLaunchedProcess()
 void CPage3::RefreshLaunchedProcess(DWORD pid, HANDLE process, ULONGLONG creationTime)
 {
 	CancelLaunchSelection();
+	// Record launched VMess target processes even when Page3 is currently hidden.
+	if (pid && g_MainTab && g_MainTab->GetPage1())
+	{
+		ULONGLONG recordedTime = creationTime;
+		if (!recordedTime && process)
+			recordedTime = ProcessActions::CreationTime(process);
+		std::wstring procPath;
+		ProcessImagePath::Query(pid, procPath);
+		const size_t slash = procPath.find_last_of(L"\\/");
+		const std::wstring baseName = slash != std::wstring::npos ? procPath.substr(slash + 1) : procPath;
+		g_MainTab->GetPage1()->RecordVmessLaunchedProcess(pid, recordedTime, baseName.c_str());
+	}
 	// Launching from another page or a background instance must not switch
 	// pages, enumerate hidden processes, or schedule a later forced selection.
 	if (!IsWindowVisible() || !m_ListCtrl.IsWindowVisible()) return;
@@ -2597,11 +3551,11 @@ int CPage3::UpdatePslist(BOOL bRefresh)
 	{
 		m_processQueryTick = GetTickCount();
 		m_processSlowShown = FALSE;
-		if (bRefresh || m_displayedProcesses.empty())
-		{
-			SetDlgItemText(IDC_STATIC_PAGE_SUBTITLE, Localization::Get(L"page3.loading_processes"));
-			m_processStatusShown = TRUE;
-		}
+		m_processLoading = TRUE;
+		m_processSpinnerTick = 0;
+		// Temporarily disabled. Keep the animation implementation for later reuse.
+		// SetTimer(TIMER_PROCESS_SPINNER, 50, NULL);
+		// DrawProcessLoadingIndicator();
 	}
 	// Also poll a previous in-flight query after collapse/reopen. Never create a second worker.
 	if (!m_pollingProcesses) m_pollingProcesses = SetTimer(TIMER_PROCESS_RESULT, 100, NULL) != 0;
@@ -2612,11 +3566,23 @@ void CPage3::OnShowWindow(BOOL show, UINT status)
 {
 	CModernDialog::OnShowWindow(show, status);
 	if (!show) CancelProcessRefresh();
-	else PostMessage(WM_PROCESS_LIST_REQUEST);
+	else
+	{
+		PostMessage(WM_PROCESS_LIST_REQUEST);
+		const CString groupKey = MakeActiveLatencyGroupKey();
+		if (!groupKey.IsEmpty() && m_latencyCache.find(groupKey) == m_latencyCache.end() && m_inFlightLatencyGroup != groupKey)
+			RequestLatencyProbe(false);
+	}
 }
 
 void CPage3::OnDestroy()
 {
+	CancelLatencyProbe();
+	if (m_latencyTestProxy)
+	{
+		ReleaseGlobalProxyInstance();
+		m_latencyTestProxy = NULL;
+	}
 	CancelProcessRefresh();
 	CModernDialog::OnDestroy();
 }
@@ -2632,7 +3598,11 @@ void CPage3::CancelProcessRefresh()
 	m_pendingBrowserSelection.clear();
 	KillTimer(TIMER_PROCESS_FILTER);
 	KillTimer(TIMER_PROCESS_RESULT);
+	KillTimer(TIMER_PROCESS_SPINNER);
 	m_pollingProcesses = FALSE;
+	m_processLoading = FALSE;
+	// Temporarily disabled. Keep the animation implementation for later reuse.
+	// DrawProcessLoadingIndicator();
 	m_processQuery.Cancel();
 	m_pendingFinderTarget = NULL;
 	m_pendingProcessRows.clear();
@@ -2643,11 +3613,23 @@ void CPage3::CancelProcessRefresh()
 		m_processSortData.clear();
 		m_displayedProcesses.clear();
 		m_processTreePrefixes.clear();
+		m_processTreeParents.clear();
 	}
 	m_applyingProcesses = FALSE;
 	if (m_btnInject.GetSafeHwnd()) m_btnInject.EnableWindow(TRUE);
 	if (m_btnWindowFinder.GetSafeHwnd()) m_btnWindowFinder.EnableWindow(TRUE);
 	if (m_btnTerminate.GetSafeHwnd()) m_btnTerminate.EnableWindow(!m_terminating && m_ListCtrl.GetSelectedCount() > 0);
+}
+
+void CPage3::DrawProcessLoadingIndicator()
+{
+	if (!m_processLoadingIndicator.GetSafeHwnd()) return;
+	const BOOL loading = m_processLoading && m_processesExpanded;
+	m_processLoadingIndicator.ShowWindow(loading ? SW_SHOWNA : SW_HIDE);
+	if (!loading) return;
+	m_processLoadingIndicator.SetAngle(static_cast<float>((m_processSpinnerTick % 24) * 15));
+	if (m_processLoading && m_processesExpanded)
+		m_processLoadingIndicator.Invalidate(FALSE);
 }
 
 CString CPage3::ProcessDisplayName(const _myPROCESSINFO& info) const
@@ -2657,6 +3639,12 @@ CString CPage3::ProcessDisplayName(const _myPROCESSINFO& info) const
 	{
 		const auto prefix = m_processTreePrefixes.find(info.pid);
 		if (prefix != m_processTreePrefixes.end()) name = prefix->second;
+		if (m_filterText.IsEmpty() && m_processTreeParents.count(info.pid))
+		{
+			const auto collapsed = m_collapsedProcessNodes.find(info.pid);
+			name += collapsed != m_collapsedProcessNodes.end() &&
+				collapsed->second == info.startTimeValue ? _T("[+] ") : _T("[-] ");
+		}
 	}
 	return name + info.proname;
 }
@@ -2674,13 +3662,15 @@ void CPage3::PollProcessList()
 			if (!m_processSlowShown && GetTickCount() - m_processQueryTick >= 1500)
 			{
 				m_processSlowShown = TRUE;
-				m_processStatusShown = TRUE;
-				SetDlgItemText(IDC_STATIC_PAGE_SUBTITLE, Localization::Get(L"page3.slow_processes"));
 			}
 			return;
 		}
 		KillTimer(TIMER_PROCESS_RESULT);
+		KillTimer(TIMER_PROCESS_SPINNER);
 		m_pollingProcesses = FALSE;
+		m_processLoading = FALSE;
+		// Temporarily disabled. Keep the animation implementation for later reuse.
+		// DrawProcessLoadingIndicator();
 		// This can be an invalidated result after reopening. Schedule a fresh scan.
 		UpdatePslist(FALSE);
 		return;
@@ -2689,7 +3679,11 @@ void CPage3::PollProcessList()
 	{
 		m_pendingBrowserSelection.clear();
 		KillTimer(TIMER_PROCESS_RESULT);
+		KillTimer(TIMER_PROCESS_SPINNER);
 		m_pollingProcesses = FALSE;
+		m_processLoading = FALSE;
+		// Temporarily disabled. Keep the animation implementation for later reuse.
+		// DrawProcessLoadingIndicator();
 		m_pendingFinderTarget = NULL;
 		SetDlgItemText(IDC_STATIC_PAGE_SUBTITLE, Localization::Get(L"page3.process_read_failed"));
 		m_processStatusShown = TRUE;
@@ -2697,7 +3691,6 @@ void CPage3::PollProcessList()
 	}
 	m_processSortData.clear();
 	for (const auto& row : result->value) m_processSortData[row.pid] = row;
-	BuildProcessTree();
 	BeginFilteredUpdate(false);
 }
 
@@ -2962,9 +3955,14 @@ namespace
 	};
 }
 
-void CPage3::BuildProcessTree()
+void CPage3::BuildProcessTree(const std::set<std::pair<DWORD, ULONGLONG>>* filterSubset)
 {
 	m_processTreePrefixes.clear();
+	m_processTreeParents.clear();
+
+	auto isIncluded = [filterSubset](const _myPROCESSINFO& proc) -> bool {
+		return !filterSubset || filterSubset->count(std::make_pair(proc.pid, proc.startTimeValue)) != 0;
+	};
 
 	std::map<DWORD, std::vector<DWORD> > children;
 	std::vector<DWORD> roots;
@@ -2973,12 +3971,15 @@ void CPage3::BuildProcessTree()
 	{
 		_myPROCESSINFO& process = it->second;
 		process.treeOrder = -1;
+		if (!isIncluded(process))
+			continue;
 
 		std::map<DWORD, _myPROCESSINFO>::const_iterator parent =
 			m_processSortData.find(process.parentPid);
 		BOOL validParent = process.parentPid != 0
 			&& process.parentPid != process.pid
-			&& parent != m_processSortData.end();
+			&& parent != m_processSortData.end()
+			&& isIncluded(parent->second);
 
 		// PID 可能在父进程退出后被复用；能读取到时间时排除明显无效的父子关系。
 		if (validParent
@@ -3002,6 +4003,38 @@ void CPage3::BuildProcessTree()
 		it != children.end(); ++it)
 	{
 		std::sort(it->second.begin(), it->second.end(), orderLess);
+		m_processTreeParents.insert(it->first);
+		const auto process = m_processSortData.find(it->first);
+		const auto expanded = m_expandedProcessNodes.find(it->first);
+		const bool userExpanded = process != m_processSortData.end() &&
+			expanded != m_expandedProcessNodes.end() &&
+			expanded->second == process->second.startTimeValue;
+		if (process != m_processSortData.end() && !userExpanded)
+		{
+			const auto collapsed = m_collapsedProcessNodes.find(it->first);
+			if (collapsed == m_collapsedProcessNodes.end() ||
+				collapsed->second != process->second.startTimeValue)
+			{
+				m_collapsedProcessNodes[it->first] = process->second.startTimeValue;
+			}
+		}
+	}
+	for (auto it = m_collapsedProcessNodes.begin(); it != m_collapsedProcessNodes.end();)
+	{
+		const auto process = m_processSortData.find(it->first);
+		if (!m_processTreeParents.count(it->first) || process == m_processSortData.end() ||
+			process->second.startTimeValue != it->second)
+			it = m_collapsedProcessNodes.erase(it);
+		else
+			++it;
+	}
+	for (auto it = m_expandedProcessNodes.begin(); it != m_expandedProcessNodes.end();)
+	{
+		const auto process = m_processSortData.find(it->first);
+		if (process == m_processSortData.end() || process->second.startTimeValue != it->second)
+			it = m_expandedProcessNodes.erase(it);
+		else
+			++it;
 	}
 
 	std::set<DWORD> visited;
@@ -3017,7 +4050,7 @@ void CPage3::BuildProcessTree()
 	for (std::map<DWORD, _myPROCESSINFO>::const_iterator it = m_processSortData.begin();
 		it != m_processSortData.end(); ++it)
 	{
-		if (visited.find(it->first) == visited.end())
+		if (isIncluded(it->second) && visited.find(it->first) == visited.end())
 			remaining.push_back(it->first);
 	}
 	std::sort(remaining.begin(), remaining.end(), orderLess);
@@ -3213,14 +4246,7 @@ void CPage3::UpdateProcessNameDisplay()
 		if (process == m_processSortData.end())
 			continue;
 
-		CString displayName;
-		if (m_sortState == PROCESS_SORT_NONE)
-		{
-			std::map<DWORD, CString>::const_iterator prefix = m_processTreePrefixes.find(pid);
-			if (prefix != m_processTreePrefixes.end())
-				displayName = prefix->second;
-		}
-		displayName += process->second.proname;
+		const CString displayName = ProcessDisplayName(process->second);
 		if (displayed.columns[0] != displayName)
 		{
 			m_ListCtrl.SetItemText(item, 1, displayName);
@@ -3283,7 +4309,7 @@ void CPage3::OnLvnColumnClickProcessList(NMHDR* notifyHeader, LRESULT* result)
 	}
 
 	UpdateSortIndicator();
-	ApplyProcessSort();
+	BeginFilteredUpdate(true);
 	if (result)
 		*result = 0;
 }
@@ -3536,10 +4562,24 @@ void CPage3::OnTimer(UINT_PTR nIDEvent)
 		return;
 	}
 	if (nIDEvent == TIMER_PROCESS_RESULT) { PollProcessList(); return; }
+	// Temporarily disabled with the loading animation. Preserve this block for later reuse.
+	// if (nIDEvent == TIMER_PROCESS_SPINNER)
+	// {
+	// 	if (!m_processLoading || !m_processesExpanded)
+	// 	{
+	// 		KillTimer(TIMER_PROCESS_SPINNER);
+	// 		return;
+	// 	}
+	// 	++m_processSpinnerTick;
+	// 	DrawProcessLoadingIndicator();
+	// 	return;
+	// }
+	if (nIDEvent == TIMER_LATENCY_POLL) { PollLatencyProbe(); return; }
 	if (nIDEvent == TIMER_BROWSER_LAUNCH) { CheckBrowserLaunches(); return; }
 	if (nIDEvent == TIMER_LAUNCH_PANEL)
 	{
 		if (IsWindowVisible() && !m_recentLaunching) RefreshLaunchPanel();
+		RefreshTimezoneControls();
 		return;
 	}
 	// TODO: 在此添加消息处理程序代码和/或调用默认值
@@ -3574,8 +4614,12 @@ void CPage3::OnTimer(UINT_PTR nIDEvent)
 
 void CPage3::OnPageActivated()
 {
+	RefreshTimezoneControls();
+	LayoutProcessPage();
 	RefreshLaunchPanel();
-	if (m_processesExpanded && !m_btnWindowFinder.IsTracking())
+	if (!m_processesExpanded)
+		SetProcessesExpanded(TRUE);
+	else if (!m_btnWindowFinder.IsTracking())
 		UpdatePslist(TRUE);
 }
 
@@ -3586,6 +4630,9 @@ BOOL CPage3::ShouldInjectNewProcess(LPHookNewProcessInfo lphnpi)
 
 BOOL CPage3::ShouldProxyChildProcess(LPHookNewProcessInfo lphnpi)
 {
+	// Hard-coded anti-loopback whitelist: never hook or inject core\mihomo.exe.
+	if (lphnpi && lphnpi->szAppPath[0] && Vmess::IsCoreExecutablePath(lphnpi->szAppPath))
+		return FALSE;
 	BOOL bShouldInject = TRUE;
 	LPCTSTR skippedReason = NULL;
 	{
@@ -3653,10 +4700,16 @@ AppLaunchResult CPage3::InjectNewProcess(LPHookNewProcessInfo lphnpi)
 		return APP_LAUNCH_POLICY_BLOCKED;
 	}
 
+	if (m_timezoneProbeRunning && !m_timezoneAutoReady &&
+		m_timezoneModeCombo.GetCurSel() == TIMEZONE_MODE_AUTO)
+		g_MainTab->AddLogText(0, L"Timezone probe pending; launched with system default.\r\n");
+
 	CPage2 *pPage2 = g_MainTab->GetPage2();
 	SetLastError(ERROR_SUCCESS);
+	pPRC->SetLanguageLaunch(hnpi.dwProcessId, hnpi.processCreateTime);
 	bRet = InjectDll(hProcess, hnpi.dwProcessId, hnpi.dwThreadId, szPipeName);
 	const DWORD injectionError = bRet > 0 ? ERROR_SUCCESS : GetLastError();
+	if (bRet <= 0) pPRC->SetLanguageLaunch(hnpi.dwProcessId, 0);
 	pPage2->OnChildInjectionResult(&hnpi, bRet > 0);
 	if (bRet <= 0)
 	{
@@ -3752,7 +4805,8 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 	BOOL strictInjection,
 	AppLaunchElevationMode elevationMode,
 	const CString& initialArguments,
-	const CString& initialWorkingDirectory, AutomationProcessIdentity* process, BOOL literalArguments, int showWindow, BOOL shellLaunch)
+	const CString& initialWorkingDirectory, AutomationProcessIdentity* process, BOOL literalArguments, int showWindow,
+	BOOL shellLaunch)
 {
 	m_launchInjectionError = ERROR_SUCCESS;
 	if (!fileName || !fileName[0])
@@ -3888,6 +4942,13 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 		return result;
 	}
 
+	std::vector<wchar_t> environment;
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (settings && settings->IsSystemProxyIsolationEnabled() && !ProxyEnvironment::CopyCurrent(environment))
+	{
+		myWow64RevertWow64FsRedirection(WowRedirOldValue);
+		return APP_LAUNCH_CREATE_PROCESS_FAILED;
+	}
 	LPTSTR mutableCommandLine = commandLine.GetBuffer();
 	ret = CreateProcess(
 		szTargetPath,
@@ -3895,8 +4956,8 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 		0,
 		0,
 		0,
-		CREATE_SUSPENDED,
-		0,
+		CREATE_SUSPENDED | (environment.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT),
+		environment.empty() ? NULL : environment.data(),
 		szBaseDir[0] == 0 ? NULL : szBaseDir,
 		&si,
 		&pi);
@@ -4209,6 +5270,762 @@ void CPage3::OnProcessFilterChanged()
 	SetTimer(TIMER_PROCESS_FILTER, 150, NULL);
 }
 
+void CPage3::RefreshQuickProfileCombo()
+{
+	if (!m_quickProfileCombo.GetSafeHwnd() || m_syncingQuickProfile)
+		return;
+	if (m_quickProfileCombo.GetDroppedState())
+		return;
+
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings)
+		return;
+
+	std::vector<CString> names;
+	settings->GetSavedProfileNames(names);
+
+	const BOOL running = g_MainTab && g_MainTab->IsProxyRunning();
+	const CString activeName = running
+		? g_MainTab->GetRunningProfileName()
+		: settings->GetSelectedProfileName();
+
+	std::vector<QuickGroupItem> newGroups;
+	std::vector<CPage1::CustomProfileEntry> customProfiles;
+	settings->GetCustomProfiles(customProfiles);
+
+	for (size_t i = 0; i < names.size(); ++i)
+	{
+		bool isDirect = false, isSub = false, isCustom = false;
+		CString typeTag;
+		if (!settings->ClassifyProfile(names[i], isDirect, isSub, isCustom, typeTag))
+			continue;
+		if (isCustom)
+			continue;
+		QuickGroupItem item;
+		item.kind = isSub ? QuickGroupItem::SUBSCRIPTION : QuickGroupItem::DIRECT;
+		item.name = names[i];
+		newGroups.push_back(item);
+	}
+	if (!customProfiles.empty())
+	{
+		QuickGroupItem customGroup;
+		customGroup.kind = QuickGroupItem::CUSTOM_GROUP;
+		customGroup.name = settings->GetCustomGroupName();
+		newGroups.push_back(customGroup);
+	}
+
+	BOOL listChanged = (m_quickProfileCombo.GetCount() != static_cast<int>(newGroups.size()));
+	if (!listChanged)
+	{
+		for (size_t i = 0; i < newGroups.size(); ++i)
+		{
+			CString existing;
+			m_quickProfileCombo.GetLBText(static_cast<int>(i), existing);
+			if (existing != newGroups[i].name)
+			{
+				listChanged = TRUE;
+				break;
+			}
+		}
+	}
+
+	m_syncingQuickProfile = TRUE;
+	if (listChanged)
+	{
+		m_quickProfileCombo.ResetContent();
+		for (size_t i = 0; i < newGroups.size(); ++i)
+			m_quickProfileCombo.AddString(newGroups[i].name);
+	}
+	m_quickGroups.swap(newGroups);
+
+	int desiredSel = CB_ERR;
+	if (!activeName.IsEmpty())
+	{
+		bool activeDirect = false, activeSub = false, activeCustom = false;
+		CString activeTypeTag;
+		settings->ClassifyProfile(activeName, activeDirect, activeSub, activeCustom, activeTypeTag);
+		for (size_t i = 0; i < m_quickGroups.size(); ++i)
+		{
+			if (activeCustom && m_quickGroups[i].kind == QuickGroupItem::CUSTOM_GROUP)
+			{
+				desiredSel = static_cast<int>(i);
+				break;
+			}
+			if (!activeCustom && m_quickGroups[i].name.CompareNoCase(activeName) == 0)
+			{
+				desiredSel = static_cast<int>(i);
+				break;
+			}
+		}
+	}
+	if (m_quickProfileCombo.GetCurSel() != desiredSel)
+		m_quickProfileCombo.SetCurSel(desiredSel);
+
+	m_quickProfileCombo.EnableWindow(!m_quickGroups.empty() && !settings->IsProxyTesting());
+	m_syncingQuickProfile = FALSE;
+
+	if (m_quickNodeCombo.GetSafeHwnd() && !m_syncingQuickNode && !m_quickNodeCombo.GetDroppedState())
+	{
+		const QuickGroupItem::Kind selKind =
+			(desiredSel >= 0 && desiredSel < static_cast<int>(m_quickGroups.size()))
+			? m_quickGroups[static_cast<size_t>(desiredSel)].kind
+			: QuickGroupItem::DIRECT;
+		const bool wasVisible = (m_quickNodeCombo.GetStyle() & WS_VISIBLE) != 0;
+
+		std::vector<CString> newNodeNames;
+		std::vector<CString> newLabels;
+		int desiredNodeSel = CB_ERR;
+		bool showSecondary = false;
+
+		if (selKind == QuickGroupItem::SUBSCRIPTION)
+		{
+			std::vector<Vmess::SubscriptionNode> subNodes;
+			CString selectedNode;
+			if (settings->GetSubscriptionNodesForProfile(activeName, subNodes, selectedNode))
+			{
+				showSecondary = true;
+				newNodeNames.reserve(subNodes.size());
+				newLabels.reserve(subNodes.size());
+				for (size_t i = 0; i < subNodes.size(); ++i)
+				{
+					const CString nodeName = VmessUi::FromUtf8(subNodes[i].name);
+					newNodeNames.push_back(nodeName);
+					newLabels.push_back(nodeName);
+					if (!selectedNode.IsEmpty() && nodeName == selectedNode)
+						desiredNodeSel = static_cast<int>(i);
+				}
+				if (desiredNodeSel == CB_ERR && !newNodeNames.empty())
+					desiredNodeSel = 0;
+			}
+		}
+		else if (selKind == QuickGroupItem::CUSTOM_GROUP)
+		{
+			showSecondary = true;
+			newNodeNames.reserve(customProfiles.size());
+			newLabels.reserve(customProfiles.size());
+			for (size_t i = 0; i < customProfiles.size(); ++i)
+			{
+				newNodeNames.push_back(customProfiles[i].name);
+				newLabels.push_back(customProfiles[i].name);
+				if (!activeName.IsEmpty() && customProfiles[i].name.CompareNoCase(activeName) == 0)
+					desiredNodeSel = static_cast<int>(i);
+			}
+			if (desiredNodeSel == CB_ERR && !newNodeNames.empty())
+				desiredNodeSel = 0;
+		}
+
+		if (showSecondary)
+		{
+			BOOL nodeListChanged = (m_quickNodeCombo.GetCount() != static_cast<int>(newLabels.size()));
+			if (!nodeListChanged)
+			{
+				for (size_t i = 0; i < newLabels.size(); ++i)
+				{
+					CString existing;
+					m_quickNodeCombo.GetLBText(static_cast<int>(i), existing);
+					if (existing != newLabels[i])
+					{
+						nodeListChanged = TRUE;
+						break;
+					}
+				}
+			}
+
+			m_syncingQuickNode = TRUE;
+			if (nodeListChanged)
+			{
+				m_quickNodeCombo.ResetContent();
+				for (size_t i = 0; i < newLabels.size(); ++i)
+					m_quickNodeCombo.AddString(newLabels[i]);
+			}
+			m_quickNodeNames.swap(newNodeNames);
+			m_quickNodeCombo.SetItemKeys(m_quickNodeNames);
+			if (m_quickNodeCombo.GetCurSel() != desiredNodeSel)
+				m_quickNodeCombo.SetCurSel(desiredNodeSel);
+			const CString groupKey = MakeActiveLatencyGroupKey();
+			ApplyLatencyCacheToCombo(groupKey);
+			m_quickNodeCombo.EnableWindow(!m_quickNodeNames.empty() && !settings->IsProxyTesting());
+			m_btnLatencyProbe.EnableWindow(!m_quickNodeNames.empty() && !settings->IsProxyTesting());
+			m_quickNodeCombo.ShowWindow(SW_SHOWNA);
+			m_syncingQuickNode = FALSE;
+			if (!wasVisible)
+				LayoutQuickProfileControls();
+			if (IsWindowVisible() && !groupKey.IsEmpty() &&
+				m_latencyCache.find(groupKey) == m_latencyCache.end() &&
+				m_inFlightLatencyGroup != groupKey)
+			{
+				RequestLatencyProbe(false);
+			}
+		}
+		else
+		{
+			m_syncingQuickNode = TRUE;
+			m_quickNodeNames.clear();
+			m_quickNodeCombo.SetItemKeys(m_quickNodeNames);
+			m_quickNodeCombo.ClearLatencies();
+			m_quickNodeCombo.ResetContent();
+			m_quickNodeCombo.ShowWindow(SW_HIDE);
+			m_syncingQuickNode = FALSE;
+			if (wasVisible)
+				LayoutQuickProfileControls();
+		}
+	}
+}
+
+void CPage3::OnQuickProfileDropdown()
+{
+	RefreshQuickProfileCombo();
+}
+
+void CPage3::OnQuickProfileSelChange()
+{
+	if (m_syncingQuickProfile || !m_quickProfileCombo.GetSafeHwnd())
+		return;
+	const int sel = m_quickProfileCombo.GetCurSel();
+	if (sel < 0 || sel >= static_cast<int>(m_quickGroups.size()))
+		return;
+
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings)
+		return;
+
+	const QuickGroupItem& group = m_quickGroups[static_cast<size_t>(sel)];
+	if (group.kind == QuickGroupItem::CUSTOM_GROUP)
+	{
+		std::vector<CPage1::CustomProfileEntry> customProfiles;
+		settings->GetCustomProfiles(customProfiles);
+		if (customProfiles.empty())
+			return;
+		const BOOL running = g_MainTab && g_MainTab->IsProxyRunning();
+		const CString activeName = running
+			? g_MainTab->GetRunningProfileName()
+			: settings->GetSelectedProfileName();
+		CString targetName = customProfiles[0].name;
+		for (size_t i = 0; i < customProfiles.size(); ++i)
+		{
+			if (customProfiles[i].name.CompareNoCase(activeName) == 0)
+			{
+				targetName = customProfiles[i].name;
+				break;
+			}
+		}
+		settings->SwitchToSavedProfile(targetName, TRUE, FALSE);
+	}
+	else
+	{
+		settings->SwitchToSavedProfile(group.name, TRUE, FALSE);
+	}
+	RefreshLaunchPanel();
+}
+
+CString CPage3::MakeActiveLatencyGroupKey() const
+{
+	if (!m_quickProfileCombo.GetSafeHwnd())
+		return CString();
+	const int groupSel = m_quickProfileCombo.GetCurSel();
+	if (groupSel < 0 || groupSel >= static_cast<int>(m_quickGroups.size()))
+		return CString();
+	const QuickGroupItem& group = m_quickGroups[static_cast<size_t>(groupSel)];
+	if (group.kind == QuickGroupItem::CUSTOM_GROUP)
+		return CString(L"custom");
+	if (group.kind == QuickGroupItem::SUBSCRIPTION)
+	{
+		CString key(L"sub:" + group.name);
+		key.MakeLower();
+		return key;
+	}
+	return CString();
+}
+
+void CPage3::CancelLatencyProbe()
+{
+	++m_latencyGeneration;
+	if (GetSafeHwnd())
+		KillTimer(TIMER_LATENCY_POLL);
+	if (m_latencyBridge)
+	{
+		std::lock_guard<std::mutex> lk(m_latencyBridge->mutex);
+		m_latencyBridge->hwnd = NULL;
+		m_latencyBridge->pendingItems.clear();
+		m_latencyBridge->mihomoCompleted = false;
+	}
+	m_latencySession.CancelAndJoin();
+	for (size_t i = 0; i < m_nativeTesters.size(); ++i)
+	{
+		if (m_nativeTesters[i].tester)
+		{
+			m_nativeTesters[i].tester->Stop();
+			m_nativeTesters[i].tester->Release();
+		}
+	}
+	m_nativeTesters.clear();
+	if (!m_inFlightLatencyGroup.IsEmpty())
+	{
+		auto it = m_latencyCache.find(m_inFlightLatencyGroup);
+		if (it != m_latencyCache.end())
+		{
+			for (auto& kv : it->second.items)
+				kv.second.refreshing = false;
+			if (MakeActiveLatencyGroupKey() == m_inFlightLatencyGroup && m_quickNodeCombo.GetSafeHwnd())
+				m_quickNodeCombo.SetLatencyMap(it->second.items);
+		}
+	}
+	m_inFlightLatencyGroup.Empty();
+	m_inFlightItemKeys.clear();
+	m_mihomoProbeExpected = false;
+}
+
+void CPage3::InvalidateLatencyCache(LPCTSTR groupKey)
+{
+	if (!groupKey || !groupKey[0])
+	{
+		m_latencyCache.clear();
+		if (!m_inFlightLatencyGroup.IsEmpty())
+			CancelLatencyProbe();
+		return;
+	}
+	CString key(groupKey);
+	key.MakeLower();
+	m_latencyCache.erase(key);
+	if (m_inFlightLatencyGroup == key)
+		CancelLatencyProbe();
+}
+
+void CPage3::ApplyLatencyCacheToCombo(const CString& groupKey)
+{
+	if (!m_quickNodeCombo.GetSafeHwnd())
+		return;
+	if (groupKey.IsEmpty())
+	{
+		m_quickNodeCombo.ClearLatencies();
+		return;
+	}
+	const auto cached = m_latencyCache.find(groupKey);
+	if (cached != m_latencyCache.end())
+		m_quickNodeCombo.SetLatencyMap(cached->second.items);
+	else
+		m_quickNodeCombo.ClearLatencies();
+}
+
+void CPage3::StartNativeRouteProbe(
+	const CString& profileName,
+	const ProxyInfo& firstHop,
+	const ProxyChain& chain,
+	uint64_t gen)
+{
+	if (!m_latencyTestProxy)
+		m_latencyTestProxy = GetGlobalProxyInstance();
+
+	auto recordImmediateFailure = [this, &profileName]() {
+		CNodeLatencyCombo::LatencyInfo errInfo;
+		errInfo.state = CNodeLatencyCombo::LATENCY_ERROR;
+		errInfo.delayMs = -1;
+		m_latencyCache[m_inFlightLatencyGroup].items[profileName] = errInfo;
+		if (MakeActiveLatencyGroupKey() == m_inFlightLatencyGroup && m_quickNodeCombo.GetSafeHwnd())
+			m_quickNodeCombo.UpdateItemLatency(profileName, errInfo);
+	};
+
+	if (!m_latencyTestProxy)
+	{
+		recordImmediateFailure();
+		return;
+	}
+
+	IProxyTester* tester = m_latencyTestProxy->CreateTester();
+	if (!tester)
+	{
+		recordImmediateFailure();
+		return;
+	}
+
+	PRCClient client;
+	client.zero();
+	client.sType = SOCK_STREAM;
+	strcpy_s(client.szDomainName, "www.gstatic.com");
+	client.dstAddr.SetPort(443);
+
+	ActiveNativeTester active;
+	active.tester = tester;
+	active.key = profileName;
+	active.startTick = GetTickCount();
+	active.generation = gen;
+	m_nativeTesters.push_back(active);
+
+	ProxyInfo hopCopy = firstHop;
+	ProxyChain chainCopy = chain;
+	const BOOL started = chainCopy.size() >= 2
+		? tester->StartChain(this, &client, &chainCopy[0], static_cast<INT>(chainCopy.size()))
+		: tester->Start(this, &client, &hopCopy);
+	if (!started)
+	{
+		bool alreadyCompleted = false;
+		for (size_t i = 0; i < m_nativeTesters.size(); ++i)
+		{
+			if (m_nativeTesters[i].tester == tester)
+			{
+				alreadyCompleted = m_nativeTesters[i].completed;
+				if (!alreadyCompleted)
+				{
+					m_nativeTesters.erase(m_nativeTesters.begin() + static_cast<ptrdiff_t>(i));
+				}
+				break;
+			}
+		}
+		if (!alreadyCompleted)
+		{
+			tester->Stop();
+			tester->Release();
+			recordImmediateFailure();
+		}
+	}
+}
+
+void CPage3::OnProxyTesterCallback(IProxyTester* pTester, int nErrorCode, WPARAM, LPARAM)
+{
+	if (HIWORD(nErrorCode) != LAYERCALLBACK_LAYERSPECIFIC)
+		return;
+	const int code = LOWORD(nErrorCode);
+	const DWORD now = GetTickCount();
+	uint64_t gen = 0;
+	bool matched = false;
+	for (size_t i = 0; i < m_nativeTesters.size(); ++i)
+	{
+		ActiveNativeTester& t = m_nativeTesters[i];
+		if (t.tester == pTester && !t.completed)
+		{
+			t.completed = true;
+			t.delayMs = (code == 0) ? max(1, static_cast<int>(now - t.startTick)) : -1;
+			gen = t.generation;
+			matched = true;
+			break;
+		}
+	}
+	if (matched && GetSafeHwnd())
+		PostMessage(WM_LATENCY_PROGRESS, static_cast<WPARAM>(gen), 1);
+}
+
+void CPage3::CheckFinalizeLatencyProbe()
+{
+	if (m_inFlightLatencyGroup.IsEmpty())
+		return;
+
+	bool mihomoDone = !m_mihomoProbeExpected;
+	if (!mihomoDone && m_latencyBridge)
+	{
+		std::lock_guard<std::mutex> lk(m_latencyBridge->mutex);
+		mihomoDone = m_latencyBridge->mihomoCompleted;
+	}
+	if (!mihomoDone || !m_nativeTesters.empty())
+		return;
+
+	CachedGroupLatency& cached = m_latencyCache[m_inFlightLatencyGroup];
+	const bool viewingGroup = (MakeActiveLatencyGroupKey() == m_inFlightLatencyGroup && m_quickNodeCombo.GetSafeHwnd());
+	for (size_t i = 0; i < m_inFlightItemKeys.size(); ++i)
+	{
+		const CString& key = m_inFlightItemKeys[i];
+		auto it = cached.items.find(key);
+		if (it == cached.items.end() || it->second.refreshing)
+		{
+			CNodeLatencyCombo::LatencyInfo errInfo;
+			errInfo.state = CNodeLatencyCombo::LATENCY_ERROR;
+			errInfo.delayMs = -1;
+			errInfo.refreshing = false;
+			cached.items[key] = errInfo;
+			if (viewingGroup)
+				m_quickNodeCombo.UpdateItemLatency(key, errInfo);
+		}
+	}
+
+	const DWORD now = GetTickCount();
+	cached.updatedTick = now ? now : 1;
+	if (GetSafeHwnd())
+		KillTimer(TIMER_LATENCY_POLL);
+	m_inFlightLatencyGroup.Empty();
+	m_inFlightItemKeys.clear();
+	m_mihomoProbeExpected = false;
+}
+
+void CPage3::RequestLatencyProbe(bool force, const CString& onlyNode)
+{
+	if (!m_quickProfileCombo.GetSafeHwnd() || !m_quickNodeCombo.GetSafeHwnd())
+		return;
+	const int groupSel = m_quickProfileCombo.GetCurSel();
+	if (groupSel < 0 || groupSel >= static_cast<int>(m_quickGroups.size()))
+		return;
+	const QuickGroupItem group = m_quickGroups[static_cast<size_t>(groupSel)];
+	if (group.kind == QuickGroupItem::DIRECT || m_quickNodeNames.empty())
+		return;
+
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings)
+		return;
+
+	const CString groupKey = MakeActiveLatencyGroupKey();
+	if (groupKey.IsEmpty())
+		return;
+
+	if (!force)
+	{
+		const auto cached = m_latencyCache.find(groupKey);
+		if (cached != m_latencyCache.end() && cached->second.updatedTick != 0 &&
+			(GetTickCount() - cached->second.updatedTick) < 30000)
+		{
+			m_quickNodeCombo.SetLatencyMap(cached->second.items);
+			return;
+		}
+		if (!m_inFlightLatencyGroup.IsEmpty() && m_inFlightLatencyGroup == groupKey)
+			return;
+		if (!settings->CanAutomaticallyProbeLatency())
+			return;
+	}
+
+	CancelLatencyProbe();
+
+	m_inFlightLatencyGroup = groupKey;
+	m_inFlightItemKeys.clear();
+	if (onlyNode.IsEmpty())
+		m_inFlightItemKeys = m_quickNodeNames;
+	else if (std::find(m_quickNodeNames.begin(), m_quickNodeNames.end(), onlyNode) != m_quickNodeNames.end())
+		m_inFlightItemKeys.push_back(onlyNode);
+	if (m_inFlightItemKeys.empty())
+		return;
+	const uint64_t gen = ++m_latencyGeneration;
+
+	CachedGroupLatency& cached = m_latencyCache[groupKey];
+	cached.updatedTick = 0;
+	for (size_t i = 0; i < m_inFlightItemKeys.size(); ++i)
+		cached.items[m_inFlightItemKeys[i]].refreshing = true;
+	m_quickNodeCombo.SetLatencyMap(cached.items);
+
+	auto bridge = std::make_shared<LatencyUiBridge>();
+	bridge->hwnd = GetSafeHwnd();
+	bridge->generation = gen;
+	m_latencyBridge = bridge;
+
+	auto onMihomoItem = [bridge, gen](const std::string& utf8Name, int delayMs) {
+		const CString itemKey = VmessUi::FromUtf8(utf8Name);
+		HWND notifyHwnd = NULL;
+		{
+			std::lock_guard<std::mutex> lk(bridge->mutex);
+			if (bridge->generation != gen || !bridge->hwnd)
+				return;
+			bridge->pendingItems.push_back(std::make_pair(itemKey, delayMs));
+			notifyHwnd = bridge->hwnd;
+		}
+		if (notifyHwnd && ::IsWindow(notifyHwnd))
+			::PostMessage(notifyHwnd, WM_LATENCY_PROGRESS, static_cast<WPARAM>(gen), 0);
+	};
+
+	auto onMihomoDone = [bridge, gen]() {
+		HWND notifyHwnd = NULL;
+		{
+			std::lock_guard<std::mutex> lk(bridge->mutex);
+			if (bridge->generation != gen || !bridge->hwnd)
+				return;
+			bridge->mihomoCompleted = true;
+			notifyHwnd = bridge->hwnd;
+		}
+		if (notifyHwnd && ::IsWindow(notifyHwnd))
+			::PostMessage(notifyHwnd, WM_LATENCY_PROGRESS, static_cast<WPARAM>(gen), 0);
+	};
+
+	const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
+	const std::wstring runtimeDir = std::wstring(static_cast<LPCWSTR>(cfgDir)) + L"\\core-runtime";
+	const std::wstring coreExePath = Vmess::ResolveDefaultCorePath();
+
+	if (group.kind == QuickGroupItem::SUBSCRIPTION)
+	{
+		std::string cacheUtf8;
+		uint16_t liveApiPort = 0;
+		std::string liveApiSecret;
+		if (!settings->GetSubscriptionProbeInfo(group.name, cacheUtf8, liveApiPort, liveApiSecret))
+		{
+			m_mihomoProbeExpected = false;
+			CheckFinalizeLatencyProbe();
+			return;
+		}
+		std::vector<std::string> nodeNames;
+		nodeNames.reserve(m_inFlightItemKeys.size());
+		for (size_t i = 0; i < m_inFlightItemKeys.size(); ++i)
+			nodeNames.push_back(VmessUi::ToUtf8(m_inFlightItemKeys[i]));
+
+		m_mihomoProbeExpected = true;
+		m_latencySession.StartSubscriptionProbe(
+			coreExePath, runtimeDir, cacheUtf8, liveApiPort, liveApiSecret,
+			nodeNames, 10000, onMihomoItem, onMihomoDone);
+		SetTimer(TIMER_LATENCY_POLL, 150, NULL);
+	}
+	else if (group.kind == QuickGroupItem::CUSTOM_GROUP)
+	{
+		std::vector<Vmess::CustomMihomoProbeEntry> mihomoEntries;
+		std::vector<CPage1::NativeProbeRoute> nativeRoutes;
+		settings->GetCustomProfileProbeSpec(mihomoEntries, nativeRoutes);
+		if (!onlyNode.IsEmpty())
+		{
+			mihomoEntries.erase(std::remove_if(mihomoEntries.begin(), mihomoEntries.end(), [&](const Vmess::CustomMihomoProbeEntry& entry) {
+				return VmessUi::FromUtf8(entry.name) != onlyNode;
+			}), mihomoEntries.end());
+			nativeRoutes.erase(std::remove_if(nativeRoutes.begin(), nativeRoutes.end(), [&](const CPage1::NativeProbeRoute& route) {
+				return route.profileName != onlyNode;
+			}), nativeRoutes.end());
+		}
+
+		m_mihomoProbeExpected = !mihomoEntries.empty();
+		if (m_mihomoProbeExpected)
+		{
+			m_latencySession.StartCustomMihomoProbe(
+				coreExePath, runtimeDir, mihomoEntries, 10000, onMihomoItem, onMihomoDone);
+		}
+		for (size_t i = 0; i < nativeRoutes.size(); ++i)
+			StartNativeRouteProbe(nativeRoutes[i].profileName, nativeRoutes[i].firstHop, nativeRoutes[i].chain, gen);
+
+		if (m_mihomoProbeExpected || !m_nativeTesters.empty())
+			SetTimer(TIMER_LATENCY_POLL, 150, NULL);
+		else
+			CheckFinalizeLatencyProbe();
+	}
+}
+
+void CPage3::PollLatencyProbe()
+{
+	if (m_inFlightLatencyGroup.IsEmpty())
+	{
+		KillTimer(TIMER_LATENCY_POLL);
+		return;
+	}
+	const DWORD now = GetTickCount();
+	const bool viewingGroup = (MakeActiveLatencyGroupKey() == m_inFlightLatencyGroup && m_quickNodeCombo.GetSafeHwnd());
+	for (size_t i = 0; i < m_nativeTesters.size();)
+	{
+		ActiveNativeTester& t = m_nativeTesters[i];
+		if (!t.completed && (now - t.startTick) >= 5000)
+		{
+			t.completed = true;
+			t.delayMs = -1;
+			if (t.tester)
+			{
+				t.tester->Stop();
+				t.tester->Release();
+			}
+			CNodeLatencyCombo::LatencyInfo errInfo;
+			errInfo.state = CNodeLatencyCombo::LATENCY_ERROR;
+			errInfo.delayMs = -1;
+			m_latencyCache[m_inFlightLatencyGroup].items[t.key] = errInfo;
+			if (viewingGroup)
+				m_quickNodeCombo.UpdateItemLatency(t.key, errInfo);
+			m_nativeTesters.erase(m_nativeTesters.begin() + static_cast<ptrdiff_t>(i));
+			continue;
+		}
+		++i;
+	}
+	CheckFinalizeLatencyProbe();
+}
+
+LRESULT CPage3::OnLatencyProgress(WPARAM generation, LPARAM)
+{
+	const uint64_t gen = static_cast<uint64_t>(generation);
+	if (m_inFlightLatencyGroup.IsEmpty() || gen != m_latencyGeneration)
+		return 0;
+
+	const bool viewingGroup = (MakeActiveLatencyGroupKey() == m_inFlightLatencyGroup && m_quickNodeCombo.GetSafeHwnd());
+	CachedGroupLatency& cached = m_latencyCache[m_inFlightLatencyGroup];
+
+	for (size_t i = 0; i < m_nativeTesters.size();)
+	{
+		if (m_nativeTesters[i].completed)
+		{
+			ActiveNativeTester t = m_nativeTesters[i];
+			m_nativeTesters.erase(m_nativeTesters.begin() + static_cast<ptrdiff_t>(i));
+			if (t.tester)
+				t.tester->Release();
+			CNodeLatencyCombo::LatencyInfo info;
+			info.state = (t.delayMs > 0) ? CNodeLatencyCombo::LATENCY_OK : CNodeLatencyCombo::LATENCY_ERROR;
+			info.delayMs = t.delayMs;
+			cached.items[t.key] = info;
+			if (viewingGroup)
+				m_quickNodeCombo.UpdateItemLatency(t.key, info);
+			continue;
+		}
+		++i;
+	}
+
+	std::vector<std::pair<CString, int>> updates;
+	if (m_latencyBridge)
+	{
+		std::lock_guard<std::mutex> lk(m_latencyBridge->mutex);
+		if (m_latencyBridge->generation == gen)
+			updates.swap(m_latencyBridge->pendingItems);
+	}
+	for (size_t i = 0; i < updates.size(); ++i)
+	{
+		CNodeLatencyCombo::LatencyInfo info;
+		info.state = updates[i].second > 0 ? CNodeLatencyCombo::LATENCY_OK :
+			(updates[i].second == 0 ? CNodeLatencyCombo::LATENCY_TIMEOUT : CNodeLatencyCombo::LATENCY_ERROR);
+		info.delayMs = updates[i].second;
+		cached.items[updates[i].first] = info;
+		if (viewingGroup)
+			m_quickNodeCombo.UpdateItemLatency(updates[i].first, info);
+	}
+
+	CheckFinalizeLatencyProbe();
+	return 0;
+}
+
+LRESULT CPage3::OnLatencyRefresh(WPARAM itemIndex, LPARAM comboHwnd)
+{
+	if (reinterpret_cast<HWND>(comboHwnd) != m_quickNodeCombo.GetSafeHwnd() ||
+		itemIndex >= static_cast<WPARAM>(m_quickNodeNames.size()))
+		return 0;
+	const CString& key = m_quickNodeNames[static_cast<size_t>(itemIndex)];
+	RequestLatencyProbe(true, key);
+	return 0;
+}
+
+void CPage3::OnQuickNodeDropdown()
+{
+	RefreshQuickProfileCombo();
+	m_quickNodeCombo.SubclassDropdownList();
+	LayoutQuickProfileControls();
+	RequestLatencyProbe(false);
+}
+
+void CPage3::OnQuickNodeSelChange()
+{
+	if (m_syncingQuickNode || !m_quickNodeCombo.GetSafeHwnd())
+		return;
+	const int sel = m_quickNodeCombo.GetCurSel();
+	if (sel < 0 || sel >= static_cast<int>(m_quickNodeNames.size()))
+		return;
+
+	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
+	if (!settings)
+		return;
+
+	const int groupSel = m_quickProfileCombo.GetCurSel();
+	if (groupSel >= 0 && groupSel < static_cast<int>(m_quickGroups.size()) &&
+		m_quickGroups[static_cast<size_t>(groupSel)].kind == QuickGroupItem::CUSTOM_GROUP)
+	{
+		settings->SwitchToSavedProfile(m_quickNodeNames[static_cast<size_t>(sel)], TRUE, FALSE);
+		RefreshLaunchPanel();
+		return;
+	}
+
+	const BOOL running = g_MainTab && g_MainTab->IsProxyRunning();
+	const CString activeName = running
+		? g_MainTab->GetRunningProfileName()
+		: settings->GetSelectedProfileName();
+	if (activeName.IsEmpty())
+		return;
+
+	settings->SwitchSubscriptionNode(activeName, m_quickNodeNames[static_cast<size_t>(sel)], FALSE);
+	RefreshLaunchPanel();
+}
+
+void CPage3::OnLatencyProbeClicked()
+{
+	RequestLatencyProbe(true);
+}
+
 void CPage3::BeginFilteredUpdate(bool filterChanged)
 {
 	if (!m_processesExpanded || !IsWindowVisible()) return;
@@ -4225,11 +6042,17 @@ void CPage3::BeginFilteredUpdate(bool filterChanged)
 			break;
 		}
 	}
+	BuildProcessTree(m_filterHooked ? &hooked : NULL);
+	auto isInSubset = [&](const _myPROCESSINFO& candidate) -> bool {
+		return !m_filterHooked || hooked.count(std::make_pair(candidate.pid, candidate.startTimeValue)) != 0;
+	};
 	m_pendingProcessRows.clear();
 	for (const auto& pair : m_processSortData)
 	{
 		const auto& info = pair.second;
-		if (m_filterHooked && !hooked.count(std::make_pair(info.pid, info.startTimeValue))) continue;
+		if (!isInSubset(info)) continue;
+		if (m_sortState == PROCESS_SORT_NONE && m_filterText.IsEmpty() &&
+			!ProcessTreeProjection::IsVisibleInSubset(info.pid, m_processSortData, m_collapsedProcessNodes, isInSubset)) continue;
 		if (!m_filterText.IsEmpty())
 		{
 			CString text;

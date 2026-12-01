@@ -351,9 +351,9 @@
       </Command>
     </PostBuildEvent>
     <PostBuildEvent>
-      <Command Condition="'$(Configuration)|$(Platform)'=='Release|x64'">call "$(SolutionDir)build-secure-transport.bat"
+      <Command Condition="'$(Configuration)|$(Platform)'=='Release|x64'">call "$(ProjectDir)..\build-secure-transport.bat"
 if errorlevel 1 exit /b %errorlevel%
-powershell -NoProfile -ExecutionPolicy Bypass -File "$(SolutionDir)..\scripts\build-mitm.ps1"</Command>
+powershell -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)..\..\scripts\build-mitm.ps1"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Platform)'=='ARM64'">
@@ -394,14 +394,31 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)..\..\scri
     <ClCompile Include="ProxyLane.cpp" />
     <ClCompile Include="AppLauncher.cpp" />
     <ClCompile Include="ProxyLaneDlg.cpp" />
+    <ClCompile Include="ProxyBadgeOverlay.cpp" />
     <ClCompile Include="ProxyController.cpp" />
     <ClCompile Include="ProxyProfileStore.cpp" />
+    <ClCompile Include="TunConflict.cpp" />
+    <ClCompile Include="TimezoneCatalog.cpp" />
+    <ClCompile Include="TimezoneProbe.cpp" />
     <ClCompile Include="PackagedAppSupport.cpp" />
     <ClCompile Include="InstalledApplications.cpp" />
     <ClCompile Include="ApplicationPicker.cpp" />
     <ClCompile Include="ApplicationCatalogCache.cpp" />
     <ClCompile Include="RecentApplications.cpp" />
     <ClCompile Include="RecentApplicationCache.cpp" />
+    <ClCompile Include="vmess\VmessConfig.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="vmess\CoreCrypto.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="vmess\CoreSidecar.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="vmess\MihomoApi.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="vmess\SubscriptionStore.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="vmess\SessionEndpointStore.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="vmess\CoreManager.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="vmess\LatencyProbe.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\api.c"><PrecompiledHeader>NotUsing</PrecompiledHeader><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\..\third_party\libyaml\include;$(ProjectDir)..\..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\loader.c"><PrecompiledHeader>NotUsing</PrecompiledHeader><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\..\third_party\libyaml\include;$(ProjectDir)..\..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\parser.c"><PrecompiledHeader>NotUsing</PrecompiledHeader><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\..\third_party\libyaml\include;$(ProjectDir)..\..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\reader.c"><PrecompiledHeader>NotUsing</PrecompiledHeader><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\..\third_party\libyaml\include;$(ProjectDir)..\..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\scanner.c"><PrecompiledHeader>NotUsing</PrecompiledHeader><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\..\third_party\libyaml\include;$(ProjectDir)..\..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
     <ClCompile Include="stdafx.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
@@ -460,13 +477,28 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)..\..\scri
     <ClInclude Include="ProxyLane.h" />
     <ClInclude Include="AppLauncher.h" />
     <ClInclude Include="ProxyLaneDlg.h" />
+    <ClInclude Include="ProxyBadgeGeometry.h" />
+    <ClInclude Include="ProxyBadgeOverlay.h" />
     <ClInclude Include="ProxyController.h" />
     <ClInclude Include="ProfileIniSection.h" />
     <ClInclude Include="ProxyProfileStore.h" />
+    <ClInclude Include="TimezoneCatalog.h" />
     <ClInclude Include="SshProfile.h" />
     <ClInclude Include="SshPrivateKey.h" />
     <ClInclude Include="SshKeyStore.h" />
     <ClInclude Include="SshAuthControls.h" />
+    <ClInclude Include="vmess\VmessConfig.h" />
+    <ClInclude Include="vmess\CoreCrypto.h" />
+    <ClInclude Include="vmess\CoreSidecar.h" />
+    <ClInclude Include="vmess\MihomoApi.h" />
+    <ClInclude Include="vmess\SubscriptionStore.h" />
+    <ClInclude Include="vmess\SubscriptionControls.h" />
+    <ClInclude Include="vmess\SessionEndpointStore.h" />
+    <ClInclude Include="vmess\CoreManager.h" />
+    <ClInclude Include="vmess\LatencyProbe.h" />
+    <ClInclude Include="vmess\VmessUiHelpers.h" />
+    <ClInclude Include="vmess\VmessLogDialog.h" />
+    <ClInclude Include="vmess\VmessControls.h" />
     <ClInclude Include="PackagedAppSupport.h" />
     <ClInclude Include="InstalledApplications.h" />
     <ClInclude Include="ApplicationPicker.h" />
@@ -475,6 +507,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)..\..\scri
     <ClInclude Include="ProcessActions.h" />
     <ClInclude Include="ProcessImagePath.h" />
     <ClInclude Include="BrowserLaunchWatch.h" />
+    <ClInclude Include="ProcessTreeProjection.h" />
     <ClInclude Include="ProcessCommandLine.h" />
     <ClInclude Include="BrowserReuseDialog.h" />
     <ClInclude Include="ScopedProcessSuspension.h" />

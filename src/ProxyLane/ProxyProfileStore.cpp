@@ -6,6 +6,8 @@
 #include "ConfigStorage.h"
 #include "SshProfile.h"
 #include "SshKeyStore.h"
+#include "vmess\CoreCrypto.h"
+#include "vmess\VmessUiHelpers.h"
 #include <set>
 
 CProxyProfileStore::CProxyProfileStore(CIniFile& ini)
@@ -74,6 +76,18 @@ BOOL CProxyProfileStore::Load(CfgProxyItem& item) const
 	item.nChildFilterMode = (int)m_ini.GetDWORD(section, _T("ChildFilterMode"), CHILDFILTER_MODE_INCLUDE);
 	item.strTargetFilter = DecodeFilter(m_ini.GetString(section, _T("TargetFilter")));
 	item.nTargetFilterMode = (int)m_ini.GetDWORD(section, _T("TargetFilterMode"), TARGETFILTER_MODE_BYPASS);
+	item.timezoneMode = (int)m_ini.GetDWORD(section, _T("TimezoneMode"), TIMEZONE_MODE_OFF);
+	item.manualTimezoneKey = m_ini.GetString(section, _T("ManualTimezoneKey"));
+	item.languageOverrideMode = (int)m_ini.GetDWORD(section, _T("LanguageOverrideMode"), 0);
+	if (item.languageOverrideMode < 0 || item.languageOverrideMode > 2)
+		item.languageOverrideMode = 0;
+	item.manualLanguageTag = m_ini.GetString(section, _T("ManualLanguageTag"));
+	if (item.manualLanguageTag != L"zh-CN" && item.manualLanguageTag != L"en-US")
+		item.manualLanguageTag.Empty();
+	if (item.timezoneMode < TIMEZONE_MODE_OFF || item.timezoneMode > TIMEZONE_MODE_MANUAL)
+		return FALSE;
+	if (item.manualTimezoneKey.GetLength() >= 128)
+		return FALSE;
 
 	item.pi.sshAuth = 0;
     item.pi.strSshKeyDigest.szbuf[0] = 0;
@@ -118,7 +132,59 @@ BOOL CProxyProfileStore::Load(CfgProxyItem& item) const
 	// Type=CHAIN marks a chain profile. Older versions do not know the type and
 	// skip the profile instead of running it as something else.
 	item.bChain = ((CString)item.pi.strProxyType).CompareNoCase(_T("CHAIN")) == 0;
+	item.bVmess = ((CString)item.pi.strProxyType).CompareNoCase(_T("VMESS")) == 0;
+	item.bSubscription = ((CString)item.pi.strProxyType).CompareNoCase(_T("SUBSCRIPTION")) == 0;
+	item.vmess = Vmess::VmessNode();
+	item.subscription = Vmess::SubscriptionConfig();
 	item.chainHops.clear();
+	if (item.bSubscription)
+	{
+		const CString encrypted = m_ini.GetString(section, _T("SubscriptionData"));
+		std::string plainJson;
+		if (encrypted.IsEmpty() ||
+			!Vmess::DpapiUnprotectBase64(VmessUi::ToUtf8(encrypted), plainJson) ||
+			!Vmess::DeserializeSubscriptionJson(plainJson, item.subscription) ||
+			!Vmess::IsValidSubscriptionId(item.subscription.id))
+		{
+			if (!plainJson.empty())
+				SecureZeroMemory(&plainJson[0], plainJson.size());
+			return FALSE;
+		}
+		if (!plainJson.empty())
+			SecureZeroMemory(&plainJson[0], plainJson.size());
+		ZeroMemory(&item.pi, sizeof(item.pi));
+		item.pi.szItemName = _T("myproxy");
+		item.pi.strProxyType = _T("SUBSCRIPTION");
+		item.nTransportMode = PROXY_TRANSPORT_PLAIN;
+		item.strTransportPsk.Empty();
+		return TRUE;
+	}
+	if (item.bVmess)
+	{
+		const CString encrypted = m_ini.GetString(section, _T("VmessData"));
+		std::string plainJson;
+		Vmess::ValidationError err;
+		if (encrypted.IsEmpty() ||
+			!Vmess::DpapiUnprotectBase64(VmessUi::ToUtf8(encrypted), plainJson) ||
+			!Vmess::DeserializeNodeJson(plainJson, item.vmess) ||
+			!Vmess::ValidateNode(item.vmess, err))
+		{
+			if (!plainJson.empty())
+				SecureZeroMemory(&plainJson[0], plainJson.size());
+			return FALSE;
+		}
+		if (!plainJson.empty())
+			SecureZeroMemory(&plainJson[0], plainJson.size());
+		// Host-side display summary only; never passed directly to Hook DLL as VMESS.
+		ZeroMemory(&item.pi, sizeof(item.pi));
+		item.pi.szItemName = _T("myproxy");
+		item.pi.strProxyType = _T("VMESS");
+		item.pi.strProxyHost = VmessUi::FromUtf8(item.vmess.address);
+		item.pi.nProxyPort = item.vmess.port;
+		item.nTransportMode = PROXY_TRANSPORT_PLAIN;
+		item.strTransportPsk.Empty();
+		return TRUE;
+	}
 	if (item.bChain)
 	{
 		// Hop1, Hop2, ... up to the first missing key; there is no hop limit.
@@ -246,16 +312,56 @@ BOOL CProxyProfileStore::Save(CfgProxyItem& item)
 	if (!ini.SetDWORD(section, _T("ChildFilterMode"), item.nChildFilterMode)) return false;
 	if (!ini.SetString(section, _T("TargetFilter"), EncodeFilter(item.strTargetFilter))) return false;
 	if (!ini.SetDWORD(section, _T("TargetFilterMode"), item.nTargetFilterMode)) return false;
+	if (!ini.SetDWORD(section, _T("TimezoneMode"), item.timezoneMode)) return false;
+	if (!ini.SetString(section, _T("ManualTimezoneKey"), item.manualTimezoneKey)) return false;
+	if (!ini.SetDWORD(section, _T("LanguageOverrideMode"), item.languageOverrideMode)) return false;
+	if (!ini.SetString(section, _T("ManualLanguageTag"), item.manualLanguageTag)) return false;
 	if (item.bChain)
 	{
 		// A chain stores its hops in place of a server.
 		if (!ini.SetString(section, _T("Type"), _T("CHAIN"))) return false;
-		const LPCTSTR serverKeys[] = { _T("Host"), _T("Port"), _T("User"), _T("Pass"), _T("Transport"), _T("PSK"), L"SshHostKey", L"SshAuth", L"SshPrivateKey", L"SshKeyFile", L"SshKeyPassphrase" };
+		const LPCTSTR serverKeys[] = { _T("Host"), _T("Port"), _T("User"), _T("Pass"), _T("Transport"), _T("PSK"), L"SshHostKey", L"SshAuth", L"SshPrivateKey", L"SshKeyFile", L"SshKeyPassphrase", L"VmessData", L"SubscriptionData" };
+		for (LPCTSTR key : serverKeys)
+			if (!ini.DeleteKeyName(section, key)) return false;
+	}
+	else if (item.bSubscription)
+	{
+		if (!ini.SetString(section, _T("Type"), _T("SUBSCRIPTION"))) return false;
+		if (!Vmess::IsValidSubscriptionId(item.subscription.id))
+		{
+			if (!Vmess::GenerateRandomHex(16, item.subscription.id))
+				return false;
+		}
+		std::string plainJson = Vmess::SerializeSubscriptionJson(item.subscription);
+		std::string protectedB64;
+		const bool ok = Vmess::DpapiProtectBase64(plainJson, protectedB64);
+		if (!plainJson.empty())
+			SecureZeroMemory(&plainJson[0], plainJson.size());
+		if (!ok || !ini.SetString(section, _T("SubscriptionData"), VmessUi::FromUtf8(protectedB64)))
+			return false;
+		const LPCTSTR serverKeys[] = { _T("Host"), _T("Port"), _T("User"), _T("Pass"), _T("Transport"), _T("PSK"), L"SshHostKey", L"SshAuth", L"SshPrivateKey", L"SshKeyFile", L"SshKeyPassphrase", L"VmessData" };
+		for (LPCTSTR key : serverKeys)
+			if (!ini.DeleteKeyName(section, key)) return false;
+	}
+	else if (item.bVmess)
+	{
+		// Persist sensitive VMess fields encrypted via DPAPI (current user scope), never in plaintext.
+		if (!ini.SetString(section, _T("Type"), _T("VMESS"))) return false;
+		std::string plainJson = Vmess::SerializeNodeJson(item.vmess);
+		std::string protectedB64;
+		const bool ok = Vmess::DpapiProtectBase64(plainJson, protectedB64);
+		if (!plainJson.empty())
+			SecureZeroMemory(&plainJson[0], plainJson.size());
+		if (!ok || !ini.SetString(section, _T("VmessData"), VmessUi::FromUtf8(protectedB64)))
+			return false;
+		const LPCTSTR serverKeys[] = { _T("Host"), _T("Port"), _T("User"), _T("Pass"), _T("Transport"), _T("PSK"), L"SshHostKey", L"SshAuth", L"SshPrivateKey", L"SshKeyFile", L"SshKeyPassphrase", L"SubscriptionData" };
 		for (LPCTSTR key : serverKeys)
 			if (!ini.DeleteKeyName(section, key)) return false;
 	}
 	else
 	{
+		if (!ini.DeleteKeyName(section, L"VmessData")) return false;
+		if (!ini.DeleteKeyName(section, L"SubscriptionData")) return false;
 		if (!WriteConnection(ini, section, item)) return false;
 	}
 	// Write the hops, then drop the keys a longer chain (or a chain this profile
@@ -293,9 +399,101 @@ BOOL CProxyProfileStore::SaveConnection(CfgProxyItem& item)
     });
 }
 
+BOOL CProxyProfileStore::SaveTimezoneSettings(LPCTSTR name, int timezoneMode, LPCTSTR manualTimezoneKey)
+{
+	if (!name || !ProfileIniSection::IsValidName(name) ||
+		timezoneMode < TIMEZONE_MODE_OFF || timezoneMode > TIMEZONE_MODE_MANUAL ||
+		(manualTimezoneKey && _tcslen(manualTimezoneKey) >= 128))
+	{
+		SetLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	return ConfigStorage::Update(m_ini.GetIniFileName(), [&](const CString& path) {
+		CIniFile ini; ini.SetIniFileName(path); ini.staging = true;
+		CProxyProfileStore current(ini);
+		CfgProxyItem existing; existing.strName = name;
+		if (!current.Load(existing))
+		{
+			SetLastError(ERROR_NOT_FOUND);
+			return false;
+		}
+		const CString section = ProfileIniSection::FromName(name);
+		return ini.SetDWORD(section, _T("TimezoneMode"), static_cast<DWORD>(timezoneMode)) &&
+			ini.SetString(section, _T("ManualTimezoneKey"), manualTimezoneKey ? manualTimezoneKey : _T(""));
+	});
+}
+
+BOOL CProxyProfileStore::SaveLanguageSettings(LPCTSTR name, int mode, const CString& tag)
+{
+	if (!name || !ProfileIniSection::IsValidName(name) || mode < 0 || mode > 2 ||
+		(!tag.IsEmpty() && tag != L"zh-CN" && tag != L"en-US"))
+	{
+		SetLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	return ConfigStorage::Update(m_ini.GetIniFileName(), [&](const CString& path) {
+		CIniFile ini; ini.SetIniFileName(path); ini.staging = true;
+		CProxyProfileStore current(ini);
+		CfgProxyItem existing; existing.strName = name;
+		if (!current.Load(existing))
+		{
+			SetLastError(ERROR_NOT_FOUND);
+			return false;
+		}
+		const CString section = ProfileIniSection::FromName(name);
+		return ini.SetDWORD(section, _T("LanguageOverrideMode"), mode) &&
+			ini.SetString(section, _T("ManualLanguageTag"), tag);
+	});
+}
+
+BOOL CProxyProfileStore::SaveSubscriptionData(LPCTSTR name, const Vmess::SubscriptionConfig& sub)
+{
+	if (!name || !ProfileIniSection::IsValidName(name))
+	{
+		SetLastError(ERROR_INVALID_NAME);
+		return FALSE;
+	}
+	return ConfigStorage::Update(m_ini.GetIniFileName(), [&](const CString& path) {
+		CIniFile ini; ini.SetIniFileName(path); ini.staging = true;
+		CProxyProfileStore current(ini);
+		CfgProxyItem existing; existing.strName = name;
+		if (!current.Load(existing) || !existing.bSubscription)
+		{
+			SetLastError(ERROR_NOT_FOUND);
+			return false;
+		}
+		Vmess::SubscriptionConfig updated = sub;
+		if (!Vmess::IsValidSubscriptionId(updated.id))
+			updated.id = existing.subscription.id;
+		std::string plainJson = Vmess::SerializeSubscriptionJson(updated);
+		std::string protectedB64;
+		const bool ok = Vmess::DpapiProtectBase64(plainJson, protectedB64);
+		if (!plainJson.empty())
+			SecureZeroMemory(&plainJson[0], plainJson.size());
+		if (!ok)
+			return false;
+		return ini.SetString(ProfileIniSection::FromName(name), _T("SubscriptionData"), VmessUi::FromUtf8(protectedB64)) != FALSE;
+	});
+}
+
 BOOL CProxyProfileStore::Delete(LPCTSTR name)
 {
-	return RecentApplications::DeleteProfile(name, m_ini.GetIniFileName());
+	std::string subIdToDelete;
+	if (name && name[0])
+	{
+		CfgProxyItem item;
+		item.strName = name;
+		if (Load(item) && item.bSubscription && !item.subscription.id.empty())
+			subIdToDelete = item.subscription.id;
+	}
+	const BOOL deleted = RecentApplications::DeleteProfile(name, m_ini.GetIniFileName());
+	if (deleted && !subIdToDelete.empty())
+	{
+		const CString dir = ConfigStorage::Directory(m_ini.GetIniFileName());
+		if (!dir.IsEmpty())
+			Vmess::DeleteSubscriptionCache(std::wstring(static_cast<LPCWSTR>(dir)), subIdToDelete);
+	}
+	return deleted;
 }
 
 void CProxyProfileStore::SetLastSelected(LPCTSTR name)
@@ -305,9 +503,11 @@ void CProxyProfileStore::SetLastSelected(LPCTSTR name)
 
 BOOL CProxyProfileStore::IsChainHop(const CfgProxyItem& item)
 {
+	if (item.bChain || item.bVmess || item.bSubscription)
+		return FALSE;
 	ProxyInfo pi = item.pi;
 	const int type = pi.GetProxyType();
-	return !item.bChain && (type == PROXYTYPE_SOCKS5 ||
+	return (type == PROXYTYPE_SOCKS5 ||
 		type == PROXYTYPE_HTTP10 || type == PROXYTYPE_HTTP11 || type == PROXYTYPE_SSH);
 }
 

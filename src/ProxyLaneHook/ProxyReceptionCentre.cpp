@@ -735,6 +735,44 @@ BOOL CProxyReceptionCentre::AuthorizeProcessPipeAccess(HANDLE targetProcess)
 	return m_pGlobalProxy->GetPipeAccess().AuthorizeProcess(targetProcess);
 }
 
+void CProxyReceptionCentre::SetLanguageLaunch(DWORD processId, ULONGLONG createTime)
+{
+	EnterCriticalSection(&m_ReleasedChildrenLock);
+	if (createTime)
+		m_languageLaunches[processId] = createTime;
+	else
+		m_languageLaunches.erase(processId);
+	LeaveCriticalSection(&m_ReleasedChildrenLock);
+}
+
+void CProxyReceptionCentre::CancelLanguageLaunch(DWORD processId, ULONGLONG createTime)
+{
+	EnterCriticalSection(&m_ReleasedChildrenLock);
+	const auto entry = m_languageLaunches.find(processId);
+	if (entry != m_languageLaunches.end() && entry->second == createTime)
+		m_languageLaunches.erase(entry);
+	LeaveCriticalSection(&m_ReleasedChildrenLock);
+}
+
+DWORD CProxyReceptionCentre::TakeLaunchLanguage(DWORD processId)
+{
+	if (!processId) return PROXY_LANGUAGE_SYSTEM;
+	ULONGLONG expected = 0;
+	EnterCriticalSection(&m_ReleasedChildrenLock);
+	auto entry = m_languageLaunches.find(processId);
+	if (entry != m_languageLaunches.end())
+	{
+		expected = entry->second;
+		m_languageLaunches.erase(entry);
+	}
+	LeaveCriticalSection(&m_ReleasedChildrenLock);
+	ULONGLONG actual = 0;
+	if (!expected || !QueryProcessCreateTime(processId, &actual) || actual != expected)
+		return PROXY_LANGUAGE_SYSTEM;
+	auto settings = m_pGlobalProxy->GetSettingsInstance();
+	return settings ? settings->GetProxyLanguage() : PROXY_LANGUAGE_SYSTEM;
+}
+
 IProxyTaskMgr* CProxyReceptionCentre::GetPTMInstance(int type)
 {
 	if(type == 0)//tcp
@@ -1052,6 +1090,16 @@ VOID CProxyReceptionCentre::OnTimer(UINT_PTR nIDEvent)
 					}
 				}
 			}
+			EnterCriticalSection(&m_ReleasedChildrenLock);
+			for (auto it = m_languageLaunches.begin(); it != m_languageLaunches.end();)
+			{
+				ULONGLONG created = 0;
+				if (!QueryProcessCreateTime(it->first, &created) || created != it->second)
+					it = m_languageLaunches.erase(it);
+				else
+					++it;
+			}
+			LeaveCriticalSection(&m_ReleasedChildrenLock);
 			CheckSuspendedChildren();
 		}
 		break;
@@ -1258,6 +1306,14 @@ BOOL CProxyReceptionCentre::GetProxySettingsInfo(LPProxySettingsInfo lpPSI)
 	}
 
 	return pPS->GetProxySettings(lpPSI);
+}
+
+BOOL CProxyReceptionCentre::GetProxyTimezoneInfo(LPProxyTimezonePayload payload)
+{
+	if (!payload || !m_pGlobalProxy)
+		return FALSE;
+	IProxySettings* pPS = m_pGlobalProxy->GetSettingsInstance();
+	return pPS && pPS->GetProxyTimezoneInfo(payload);
 }
 
 

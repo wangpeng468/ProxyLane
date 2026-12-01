@@ -43,6 +43,11 @@ public:
 	BOOL IsProxyRunning() const { return m_proxyRunning; }
 	CString GetRunningProfileName() const { return m_runningProfileName; }
 	CString GetRunningRecentProfileId() const { return m_runningRecentProfileId; }
+	void GetLastTrafficRates(double& uploadRate, double& downloadRate) const
+	{
+		uploadRate = m_lastUploadRate;
+		downloadRate = m_lastDownloadRate;
+	}
 
 	CPage1* GetPage1() { return &m_page1; }
 	CPage2* GetPage2() { return &m_page2; }
@@ -67,6 +72,8 @@ protected:
 	CString m_runningProfileName;
 	CString m_runningRecentProfileId;
 	CTrafficRateSampler m_trafficSampler;
+	double m_lastUploadRate = 0.0;
+	double m_lastDownloadRate = 0.0;
 	CPage1 m_page1;
 	CPage2 m_page2;
 	CPage3 m_page3;

@@ -42,7 +42,8 @@ namespace
 {
 	const DWORD kMaxIniCharacters = 1024 * 1024;
 	BOOL ReadIniBuffer(const CString& path, LPCTSTR section, LPCTSTR key,
-		LPCTSTR fallback, BOOL sections, BOOL wholeSection, std::vector<TCHAR>& buffer)
+		LPCTSTR fallback, BOOL sections, BOOL wholeSection, std::vector<TCHAR>& buffer,
+		DWORD* usedCharacters = NULL)
 	{
 		for (DWORD size = 512; size <= kMaxIniCharacters; size *= 2)
 		{
@@ -55,7 +56,11 @@ namespace
 			if (!used && error && error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
 				return FALSE;
 			const DWORD reserve = sections || wholeSection ? 2 : 1;
-			if (used < size - reserve) return TRUE;
+			if (used < size - reserve)
+			{
+				if (usedCharacters) *usedCharacters = used;
+				return TRUE;
+			}
 		}
 		SetLastError(ERROR_BUFFER_OVERFLOW);
 		return FALSE;
@@ -65,12 +70,18 @@ namespace
 int CIniFile::GetSectionList(list<CString>& ls)
 {
 	std::vector<TCHAR> buffer;
-	if (!ReadIniBuffer(IniFileName, NULL, NULL, NULL, TRUE, FALSE, buffer)) return -1;
+	DWORD used = 0;
+	if (!ReadIniBuffer(IniFileName, NULL, NULL, NULL, TRUE, FALSE, buffer, &used)) return -1;
 	int count = 0;
-	for (LPCTSTR item = &buffer[0]; *item; item += _tcslen(item) + 1)
+	DWORD offset = 0;
+	while (offset < used)
 	{
-		ls.push_back(item);
+		if (!buffer[offset]) { ++offset; continue; }
+		DWORD end = offset;
+		while (end < used && buffer[end]) ++end;
+		ls.push_back(CString(&buffer[offset], static_cast<int>(end - offset)));
 		++count;
+		offset = end + 1;
 	}
 	return count;
 }

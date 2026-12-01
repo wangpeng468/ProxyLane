@@ -445,6 +445,9 @@
   <ItemGroup>
 	<ClCompile Include="ElevatedLauncher.cpp" />
     <ClCompile Include="GlobalProxy.cpp" />
+    <ClCompile Include="TimezoneHttps.cpp" />
+    <ClCompile Include="SystemProxyApiHooks.cpp" />
+    <ClCompile Include="WinInetProxyHooks.cpp" />
     <ClCompile Include="DohResolver.cpp" />
     <ClCompile Include="DetourHooks.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="AppContainerPipeAccess.cpp">
@@ -517,6 +520,9 @@
     <ClInclude Include="InjectDll.h" />
     <ClInclude Include="HookDispatch.h" />
     <ClInclude Include="DetourHooks.h" />
+    <ClInclude Include="ProxyEnvironment.h" />
+    <ClInclude Include="SystemProxyApiHooks.h" />
+    <ClInclude Include="SystemProxyRegistry.h" />
     <ClInclude Include="ProcessArchitecture.h" />
     <ClInclude Include="HookFailureDiagnostics.h" />
     <ClInclude Include="MySocket.h" />

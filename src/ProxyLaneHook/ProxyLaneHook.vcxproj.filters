@@ -96,6 +96,9 @@
     <ClCompile Include="TcpProxyTask.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="TimezoneHttps.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="SystemProxyApiHooks.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="WinInetProxyHooks.cpp"><Filter>Source Files</Filter></ClCompile>
     <ClCompile Include="DohResolver.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -288,6 +291,9 @@
     </ClInclude>
     <ClInclude Include="HookDispatch.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="DetourHooks.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="ProxyEnvironment.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="SystemProxyApiHooks.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="SystemProxyRegistry.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ProcessArchitecture.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="HookFailureDiagnostics.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="InjectDll.h">

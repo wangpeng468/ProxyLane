@@ -1995,6 +1995,38 @@ LRESULT CSoftCombo::OnMouseLeave(WPARAM, LPARAM)
 	return 0;
 }
 
+void CSoftCombo::MeasureItem(LPMEASUREITEMSTRUCT item)
+{
+	item->itemHeight = UiTheme::ScaleForWindow(m_hWnd, 24);
+}
+
+void CSoftCombo::DrawItem(LPDRAWITEMSTRUCT item)
+{
+	// The native combo can repaint its selection immediately on focus changes.
+	// Keep the closed field in OnPaint so its text always uses the same inset.
+	if (item->itemState & ODS_COMBOBOXEDIT)
+	{
+		Invalidate(FALSE);
+		return;
+	}
+
+	CDC* dc = CDC::FromHandle(item->hDC);
+	const int saved = dc->SaveDC();
+	CRect row(item->rcItem);
+	dc->FillSolidRect(row, (item->itemState & ODS_SELECTED) ? UiTheme::AccentSoft() : RGB(255, 255, 255));
+	if (item->itemID != static_cast<UINT>(-1))
+	{
+		CString text;
+		GetLBText(item->itemID, text);
+		row.DeflateRect(UiTheme::ScaleForWindow(m_hWnd, 10), 0);
+		if (CFont* font = GetFont()) dc->SelectObject(font);
+		dc->SetBkMode(TRANSPARENT);
+		dc->SetTextColor(UiTheme::TextPrimary());
+		dc->DrawText(text, row, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+	}
+	dc->RestoreDC(saved);
+}
+
 void CSoftCombo::OnPaint()
 {
 	// Keep typed text off the rounded border. The edit child resets its
@@ -2046,7 +2078,9 @@ void CSoftCombo::OnPaint()
 		dc.SetBkMode(TRANSPARENT);
 		dc.SetTextColor(enabled ? UiTheme::TextPrimary() : RGB(160, 166, 177));
 		CRect textRect(client.left + UiTheme::ScaleForWindow(m_hWnd, 10), client.top,
-			arrowRect.left - UiTheme::ScaleForWindow(m_hWnd, 6), client.bottom);
+			max(client.left + UiTheme::ScaleForWindow(m_hWnd, 16),
+				arrowRect.left - UiTheme::ScaleForWindow(m_hWnd, 6) - FieldRightInset()),
+			client.bottom);
 		dc.DrawText(text, textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 		if (oldFont) dc.SelectObject(oldFont);
 	}
@@ -2065,10 +2099,54 @@ namespace
 		return key;
 	}
 
-	// The drop-down list of a profile combo gets the soft border of the fields.
+	// The drop-down list of a profile/node combo gets the soft border of the fields.
+	// When dwRefData is a CNodeLatencyCombo HWND, keep the drop-down below the combo box
+	// and strictly inside the host window height (preserving its configured width).
 	LRESULT CALLBACK ComboListSubclassProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam,
-		UINT_PTR id, DWORD_PTR)
+		UINT_PTR id, DWORD_PTR dwRefData)
 	{
+		if (dwRefData != 0 && message == WM_MOUSEMOVE)
+		{
+			TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE, hWnd, 0 };
+			_TrackMouseEvent(&track);
+			::SendMessage(reinterpret_cast<HWND>(dwRefData), WM_NODE_LATENCY_PILL_HIT_TEST,
+				message, lParam);
+		}
+		if (dwRefData != 0 && message == WM_MOUSELEAVE)
+			::SendMessage(reinterpret_cast<HWND>(dwRefData), WM_NODE_LATENCY_PILL_HIT_TEST,
+				message, lParam);
+		if (dwRefData != 0 && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK) &&
+			::SendMessage(reinterpret_cast<HWND>(dwRefData), WM_NODE_LATENCY_PILL_HIT_TEST,
+				message, lParam))
+			return 0;
+		if (message == WM_WINDOWPOSCHANGING && dwRefData != 0)
+		{
+			HWND comboHwnd = reinterpret_cast<HWND>(dwRefData);
+			WINDOWPOS* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+			if (wp && ::IsWindow(comboHwnd) && (!(wp->flags & SWP_NOSIZE) || !(wp->flags & SWP_NOMOVE)))
+			{
+				CRect comboRect;
+				::GetWindowRect(comboHwnd, &comboRect);
+				HWND root = ::GetAncestor(comboHwnd, GA_ROOT);
+				CRect winRect;
+				if (root && ::GetClientRect(root, &winRect))
+				{
+					::MapWindowPoints(root, NULL, reinterpret_cast<LPPOINT>(&winRect), 2);
+					const int margin = UiTheme::ScaleForWindow(comboHwnd, 8);
+					const int maxDropH = max(UiTheme::ScaleForWindow(comboHwnd, 80),
+						static_cast<int>(winRect.bottom - comboRect.bottom - margin));
+					wp->y = comboRect.bottom;
+					if (wp->cy > maxDropH)
+						wp->cy = maxDropH;
+					if (wp->cx > 0 && wp->x + wp->cx > winRect.right - margin)
+						wp->x = max(winRect.left + margin, static_cast<int>(winRect.right - margin - wp->cx));
+					wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+				}
+			}
+		}
+		if (dwRefData != 0 && message == WM_NCDESTROY && ::IsWindow(reinterpret_cast<HWND>(dwRefData)))
+			::SendMessage(reinterpret_cast<HWND>(dwRefData), WM_NODE_LATENCY_PILL_HIT_TEST,
+				message, reinterpret_cast<LPARAM>(hWnd));
 		if (message == WM_NCDESTROY)
 			::RemoveWindowSubclass(hWnd, ComboListSubclassProc, id);
 		const LRESULT result = ::DefSubclassProc(hWnd, message, wParam, lParam);
@@ -2234,4 +2312,496 @@ void CProfileCombo::DrawItem(LPDRAWITEMSTRUCT drawItem)
 		dc->DrawText(entry.detail, detailRect, format | DT_TOP);
 	}
 	dc->SelectObject(oldFont);
+}
+
+IMPLEMENT_DYNAMIC(CNodeLatencyCombo, CSoftCombo)
+
+BEGIN_MESSAGE_MAP(CNodeLatencyCombo, CSoftCombo)
+	ON_WM_CREATE()
+	ON_WM_TIMER()
+	ON_WM_DESTROY()
+	ON_MESSAGE(WM_NODE_LATENCY_PILL_HIT_TEST, &CNodeLatencyCombo::OnLatencyPillHitTest)
+END_MESSAGE_MAP()
+
+namespace
+{
+	const UINT_PTR kLatencyMarqueeTimerId = 0x7A01;
+
+	void DrawCapsuleMarquee(HDC dc, const CRect& pillRect, DWORD tickMs)
+	{
+		if (!dc || pillRect.Width() < 4 || pillRect.Height() < 4)
+			return;
+		Gdiplus::Graphics graphics(dc);
+		graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+		graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+		const Gdiplus::REAL strokePx = 2.0f;
+		const Gdiplus::REAL inset = strokePx / 2.0f;
+		const Gdiplus::REAL x = static_cast<Gdiplus::REAL>(pillRect.left) + inset;
+		const Gdiplus::REAL y = static_cast<Gdiplus::REAL>(pillRect.top) + inset;
+		const Gdiplus::REAL w = static_cast<Gdiplus::REAL>(pillRect.Width()) - strokePx;
+		const Gdiplus::REAL h = static_cast<Gdiplus::REAL>(pillRect.Height()) - strokePx;
+		if (w <= 2.0f || h <= 2.0f)
+			return;
+		const Gdiplus::REAL d = h;
+
+		Gdiplus::GraphicsPath path;
+		path.AddArc(x, y, d, d, 180.0f, 90.0f);
+		path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+		path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+		path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+		path.CloseFigure();
+
+		const Gdiplus::REAL cx = x + w * 0.5f;
+		const Gdiplus::REAL cy = y + h * 0.5f;
+		const Gdiplus::REAL span = max(w, h) * 0.75f;
+		const Gdiplus::REAL angleDeg = static_cast<Gdiplus::REAL>((tickMs % 1200) / 1200.0 * 360.0);
+
+		const Gdiplus::REAL positions[] = { 0.0f, 0.16f, 0.33f, 0.50f, 0.67f, 0.84f, 1.0f };
+		const Gdiplus::Color trackColors[] = {
+			Gdiplus::Color(145, 56, 189, 248),
+			Gdiplus::Color(145, 59, 130, 246),
+			Gdiplus::Color(145, 168, 85, 247),
+			Gdiplus::Color(145, 236, 72, 153),
+			Gdiplus::Color(145, 245, 158, 11),
+			Gdiplus::Color(145, 34, 197, 94),
+			Gdiplus::Color(145, 56, 189, 248)
+		};
+		const Gdiplus::Color chaseColors[] = {
+			Gdiplus::Color(255, 56, 189, 248),
+			Gdiplus::Color(255, 59, 130, 246),
+			Gdiplus::Color(255, 168, 85, 247),
+			Gdiplus::Color(255, 236, 72, 153),
+			Gdiplus::Color(255, 245, 158, 11),
+			Gdiplus::Color(255, 34, 197, 94),
+			Gdiplus::Color(255, 56, 189, 248)
+		};
+
+		Gdiplus::Matrix rotMatrix;
+		rotMatrix.Translate(cx, cy);
+		rotMatrix.Rotate(angleDeg);
+		rotMatrix.Translate(-cx, -cy);
+
+		Gdiplus::LinearGradientBrush trackBrush(
+			Gdiplus::PointF(cx - span, cy),
+			Gdiplus::PointF(cx + span, cy),
+			trackColors[0], trackColors[6]);
+		trackBrush.SetInterpolationColors(trackColors, positions, _countof(positions));
+		trackBrush.SetTransform(&rotMatrix);
+		Gdiplus::Pen trackPen(&trackBrush, strokePx);
+		graphics.DrawPath(&trackPen, &path);
+
+		Gdiplus::LinearGradientBrush chaseBrush(
+			Gdiplus::PointF(cx - span, cy),
+			Gdiplus::PointF(cx + span, cy),
+			chaseColors[0], chaseColors[6]);
+		chaseBrush.SetInterpolationColors(chaseColors, positions, _countof(positions));
+		chaseBrush.SetTransform(&rotMatrix);
+		Gdiplus::Pen chasePen(&chaseBrush, strokePx);
+		const Gdiplus::REAL phase = static_cast<Gdiplus::REAL>((tickMs % 900) / 900.0 * 9.0);
+		const Gdiplus::REAL pattern[2] = { 5.5f, 3.5f };
+		chasePen.SetDashPattern(pattern, 2);
+		chasePen.SetDashOffset(-phase);
+		chasePen.SetDashCap(Gdiplus::DashCapRound);
+		chasePen.SetStartCap(Gdiplus::LineCapRound);
+		chasePen.SetEndCap(Gdiplus::LineCapRound);
+		graphics.DrawPath(&chasePen, &path);
+	}
+}
+
+CNodeLatencyCombo::CNodeLatencyCombo()
+	: m_subclassedList(NULL)
+	, m_marqueeTimerRunning(FALSE)
+	, m_swallowPillClick(FALSE)
+	, m_hoveredPillIndex(-1)
+{
+}
+
+void CNodeLatencyCombo::SubclassDropdownList()
+{
+	if (!m_hWnd)
+		return;
+	COMBOBOXINFO info = { sizeof(info) };
+	if (::GetComboBoxInfo(m_hWnd, &info) && info.hwndList && info.hwndList != m_subclassedList)
+	{
+		if (::SetWindowSubclass(info.hwndList, ComboListSubclassProc, 0, reinterpret_cast<DWORD_PTR>(m_hWnd)))
+			m_subclassedList = info.hwndList;
+	}
+}
+
+bool CNodeLatencyCombo::HandleDropdownListMouseMessage(const MSG& message)
+{
+	if (!m_hWnd)
+		return false;
+	COMBOBOXINFO info = { sizeof(info) };
+	if (!::GetComboBoxInfo(m_hWnd, &info) || message.hwnd != info.hwndList)
+		return false;
+
+	if (message.message == WM_MOUSEMOVE || message.message == WM_MOUSELEAVE)
+	{
+		::SendMessage(m_hWnd, WM_NODE_LATENCY_PILL_HIT_TEST, message.message, message.lParam);
+		return false;
+	}
+	if (message.message == WM_LBUTTONDOWN || message.message == WM_LBUTTONUP || message.message == WM_LBUTTONDBLCLK)
+		return ::SendMessage(m_hWnd, WM_NODE_LATENCY_PILL_HIT_TEST, message.message, message.lParam) != 0;
+	return false;
+}
+
+LRESULT CNodeLatencyCombo::OnLatencyPillHitTest(WPARAM message, LPARAM listPoint)
+{
+	if (message == WM_NCDESTROY)
+	{
+		if (m_subclassedList == reinterpret_cast<HWND>(listPoint))
+			m_subclassedList = NULL;
+		m_hoveredPillIndex = -1;
+		m_swallowPillClick = FALSE;
+		return 0;
+	}
+	COMBOBOXINFO info = { sizeof(info) };
+	if (!::GetComboBoxInfo(m_hWnd, &info) || !info.hwndList)
+		return 0;
+	if (message == WM_MOUSELEAVE)
+	{
+		if (m_hoveredPillIndex != -1)
+		{
+			m_hoveredPillIndex = -1;
+			::InvalidateRect(info.hwndList, NULL, FALSE);
+		}
+		return 0;
+	}
+	const DWORD item = static_cast<DWORD>(::SendMessage(info.hwndList, LB_ITEMFROMPOINT, 0, listPoint));
+	const UINT itemIndex = LOWORD(item);
+	CRect itemRect;
+	const CPoint point(GET_X_LPARAM(listPoint), GET_Y_LPARAM(listPoint));
+	bool overPill = false;
+	if (!HIWORD(item) && itemIndex < m_itemKeys.size() &&
+		::SendMessage(info.hwndList, LB_GETITEMRECT, itemIndex, reinterpret_cast<LPARAM>(&itemRect)) != LB_ERR)
+	{
+		const int pillRight = itemRect.right - S(12);
+		const int pillLeft = pillRight - S(58);
+		const int pillCenterY = itemRect.CenterPoint().y;
+		const int pillTop = pillCenterY - S(20) / 2;
+		overPill = point.x >= pillLeft && point.x < pillRight &&
+			point.y >= pillTop && point.y < pillTop + S(20);
+	}
+	if (message == WM_MOUSEMOVE)
+	{
+		const int hoveredItem = overPill ? static_cast<int>(itemIndex) : -1;
+		if (m_hoveredPillIndex != hoveredItem)
+		{
+			m_hoveredPillIndex = hoveredItem;
+			::InvalidateRect(info.hwndList, NULL, FALSE);
+		}
+		return 0;
+	}
+	if (message == WM_LBUTTONUP && m_swallowPillClick)
+	{
+		m_swallowPillClick = FALSE;
+		return 1;
+	}
+	if (!overPill)
+		return 0;
+	if (message == WM_LBUTTONDOWN)
+	{
+		m_swallowPillClick = TRUE;
+		CWnd* parent = GetParent();
+		if (parent)
+			::PostMessage(parent->GetSafeHwnd(), WM_NODE_LATENCY_REFRESH, itemIndex, reinterpret_cast<LPARAM>(m_hWnd));
+	}
+	else if (message == WM_LBUTTONDBLCLK)
+	{
+		m_swallowPillClick = TRUE;
+	}
+	return 1;
+}
+
+void CNodeLatencyCombo::PreSubclassWindow()
+{
+	CSoftCombo::PreSubclassWindow();
+	SubclassDropdownList();
+}
+
+int CNodeLatencyCombo::OnCreate(LPCREATESTRUCT createStruct)
+{
+	const int rc = CSoftCombo::OnCreate(createStruct);
+	if (rc == 0)
+		SubclassDropdownList();
+	return rc;
+}
+
+void CNodeLatencyCombo::OnDestroy()
+{
+	if (m_marqueeTimerRunning && m_hWnd)
+	{
+		KillTimer(kLatencyMarqueeTimerId);
+		m_marqueeTimerRunning = FALSE;
+	}
+	CSoftCombo::OnDestroy();
+}
+
+bool CNodeLatencyCombo::HasRefreshingItems() const
+{
+	for (std::map<CString, LatencyInfo>::const_iterator it = m_latencies.begin(); it != m_latencies.end(); ++it)
+	{
+		if (it->second.refreshing)
+			return true;
+	}
+	return false;
+}
+
+void CNodeLatencyCombo::UpdateMarqueeTimer()
+{
+	if (!m_hWnd)
+		return;
+	const bool needed = HasRefreshingItems();
+	if (needed && !m_marqueeTimerRunning)
+		m_marqueeTimerRunning = (SetTimer(kLatencyMarqueeTimerId, 45, NULL) != 0);
+	else if (!needed && m_marqueeTimerRunning)
+	{
+		KillTimer(kLatencyMarqueeTimerId);
+		m_marqueeTimerRunning = FALSE;
+	}
+}
+
+void CNodeLatencyCombo::OnTimer(UINT_PTR nIDEvent)
+{
+	if (nIDEvent == kLatencyMarqueeTimerId)
+	{
+		if (!HasRefreshingItems())
+		{
+			KillTimer(kLatencyMarqueeTimerId);
+			m_marqueeTimerRunning = FALSE;
+			return;
+		}
+		if (GetDroppedState())
+		{
+			InvalidatePopupAndField();
+			return;
+		}
+		const int sel = GetCurSel();
+		if (sel != CB_ERR && sel < static_cast<int>(m_itemKeys.size()))
+		{
+			const auto it = m_latencies.find(m_itemKeys[static_cast<size_t>(sel)]);
+			if (it != m_latencies.end() && it->second.refreshing)
+				Invalidate(FALSE);
+		}
+		return;
+	}
+	CSoftCombo::OnTimer(nIDEvent);
+}
+
+void CNodeLatencyCombo::SetItemKeys(const std::vector<CString>& keys)
+{
+	m_itemKeys = keys;
+}
+
+void CNodeLatencyCombo::SetLatencyMap(const std::map<CString, LatencyInfo>& latencies)
+{
+	m_latencies = latencies;
+	UpdateMarqueeTimer();
+	InvalidatePopupAndField();
+}
+
+void CNodeLatencyCombo::UpdateItemLatency(const CString& key, const LatencyInfo& info)
+{
+	m_latencies[key] = info;
+	UpdateMarqueeTimer();
+	InvalidatePopupAndField();
+}
+
+void CNodeLatencyCombo::ClearLatencies()
+{
+	m_latencies.clear();
+	UpdateMarqueeTimer();
+	InvalidatePopupAndField();
+}
+
+void CNodeLatencyCombo::InvalidatePopupAndField()
+{
+	if (!m_hWnd)
+		return;
+	Invalidate(FALSE);
+	if (GetDroppedState())
+	{
+		COMBOBOXINFO info = { sizeof(info) };
+		if (::GetComboBoxInfo(m_hWnd, &info) && info.hwndList && ::IsWindow(info.hwndList))
+			::InvalidateRect(info.hwndList, NULL, FALSE);
+	}
+}
+
+int CNodeLatencyCombo::FieldRightInset() const
+{
+	const int sel = GetCurSel();
+	if (sel == CB_ERR || sel >= static_cast<int>(m_itemKeys.size()))
+		return 0;
+	return S(58);
+}
+
+int CNodeLatencyCombo::DrawLatencyPill(CDC& dc, const CString& key, int right, int centerY, BOOL enabled, int itemIndex)
+{
+	LatencyInfo info;
+	const auto it = m_latencies.find(key);
+	if (it != m_latencies.end())
+		info = it->second;
+	const bool hovered = itemIndex >= 0 && itemIndex == m_hoveredPillIndex;
+
+	CString label;
+	COLORREF fill = RGB(241, 245, 249);
+	COLORREF border = CLR_NONE;
+	COLORREF textColor = RGB(148, 163, 184);
+
+	switch (info.state)
+	{
+	case LATENCY_OK:
+		label.Format(_T("%d"), info.delayMs > 0 ? info.delayMs : 1);
+		if (info.delayMs < 150)
+			fill = RGB(22, 163, 74);
+		else if (info.delayMs < 400)
+			fill = RGB(29, 125, 245);
+		else
+			fill = RGB(217, 119, 6);
+		textColor = RGB(255, 255, 255);
+		break;
+	case LATENCY_ERROR:
+		label = _T("Error");
+		fill = RGB(220, 38, 38);
+		textColor = RGB(255, 255, 255);
+		break;
+	case LATENCY_TIMEOUT:
+		label = _T("Timeout");
+		fill = RGB(220, 38, 38);
+		textColor = RGB(255, 255, 255);
+		break;
+	case LATENCY_UNKNOWN:
+	default:
+		label = _T("--");
+		fill = info.refreshing ? RGB(226, 232, 240) : RGB(241, 245, 249);
+		textColor = info.refreshing ? RGB(100, 116, 139) : RGB(148, 163, 184);
+		break;
+	}
+
+	if (!enabled)
+	{
+		fill = RGB(226, 232, 240);
+		textColor = RGB(148, 163, 184);
+	}
+	else if (hovered)
+	{
+		fill = UiTheme::Accent();
+		border = fill;
+		textColor = RGB(255, 255, 255);
+	}
+
+	const int pillW = S(58);
+	const int pillH = S(20);
+	CRect pill(right - pillW, centerY - pillH / 2, right, centerY - pillH / 2 + pillH);
+	UiTheme::FillRoundRect(dc.m_hDC, pill, pillH / 2, fill, border);
+
+	if (enabled && info.refreshing)
+		DrawCapsuleMarquee(dc.m_hDC, pill, GetTickCount());
+	if (hovered && enabled)
+	{
+		Gdiplus::Graphics graphics(dc.m_hDC);
+		graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+		const Gdiplus::Color iconColor(255, 255, 255, 255);
+		Gdiplus::Pen pen(iconColor, max(1.4f, static_cast<float>(S(16)) / 10.0f));
+		pen.SetStartCap(Gdiplus::LineCapRound);
+		pen.SetEndCap(Gdiplus::LineCapRound);
+		const Gdiplus::REAL radius = static_cast<Gdiplus::REAL>(S(5));
+		const Gdiplus::REAL cx = static_cast<Gdiplus::REAL>(pill.CenterPoint().x);
+		const Gdiplus::REAL cy = static_cast<Gdiplus::REAL>(pill.CenterPoint().y);
+		graphics.DrawArc(&pen, cx - radius, cy - radius, radius * 2, radius * 2, 45.0f, 285.0f);
+		graphics.DrawLine(&pen, cx + radius * 0.55f, cy - radius * 0.83f,
+			cx + radius * 1.0f, cy - radius * 0.78f);
+		graphics.DrawLine(&pen, cx + radius * 0.55f, cy - radius * 0.83f,
+			cx + radius * 0.74f, cy - radius * 0.35f);
+	}
+
+	if (!hovered && !m_pillFont.GetSafeHandle())
+		UiTheme::CreateUiFont(m_pillFont, m_hWnd, 8, FW_SEMIBOLD);
+	if (!hovered)
+	{
+		CFont* oldFont = dc.SelectObject(&m_pillFont);
+		dc.SetBkMode(TRANSPARENT);
+		dc.SetTextColor(textColor);
+		dc.DrawText(label, pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+		dc.SelectObject(oldFont);
+	}
+	return pill.left;
+}
+
+void CNodeLatencyCombo::PaintField(CDC& dc, const CRect& client)
+{
+	const int sel = GetCurSel();
+	if (sel == CB_ERR || sel >= static_cast<int>(m_itemKeys.size()))
+		return;
+	const int arrow = UiTheme::ScaleForWindow(m_hWnd, 10);
+	const int arrowLeft = client.right - UiTheme::ScaleForWindow(m_hWnd, 8) - arrow;
+	DrawLatencyPill(dc, m_itemKeys[static_cast<size_t>(sel)], arrowLeft - S(6), client.CenterPoint().y, IsWindowEnabled());
+}
+
+void CNodeLatencyCombo::MeasureItem(LPMEASUREITEMSTRUCT measureItem)
+{
+	if (!measureItem)
+		return;
+	measureItem->itemHeight = (measureItem->itemID == static_cast<UINT>(-1)) ? S(22) : S(34);
+}
+
+void CNodeLatencyCombo::DrawItem(LPDRAWITEMSTRUCT drawItem)
+{
+	if (!drawItem)
+		return;
+	CDC* targetDc = CDC::FromHandle(drawItem->hDC);
+	const CRect row(drawItem->rcItem);
+	if (row.IsRectEmpty())
+		return;
+
+	CDC memDc;
+	CBitmap buffer;
+	CBitmap* oldBuffer = NULL;
+	CDC* dc = targetDc;
+	CRect localRow(0, 0, row.Width(), row.Height());
+	if (memDc.CreateCompatibleDC(targetDc) && buffer.CreateCompatibleBitmap(targetDc, row.Width(), row.Height()))
+	{
+		oldBuffer = memDc.SelectObject(&buffer);
+		dc = &memDc;
+	}
+	else
+	{
+		localRow = row;
+	}
+
+	dc->FillSolidRect(localRow, RGB(255, 255, 255));
+	if (drawItem->itemID != static_cast<UINT>(-1))
+	{
+		if (drawItem->itemState & ODS_SELECTED)
+		{
+			CRect highlight(localRow);
+			highlight.DeflateRect(S(4), S(2));
+			UiTheme::FillRoundRect(dc->m_hDC, highlight, S(6), UiTheme::AccentSoft(), CLR_NONE);
+		}
+
+		CString name;
+		GetLBText(drawItem->itemID, name);
+		const CString key = (drawItem->itemID < m_itemKeys.size())
+			? m_itemKeys[drawItem->itemID]
+			: name;
+
+		CRect textRect(localRow);
+		textRect.DeflateRect(S(12), 0);
+		const int pillLeft = DrawLatencyPill(*dc, key, textRect.right, localRow.CenterPoint().y, TRUE, drawItem->itemID);
+		textRect.right = max(textRect.left + S(16), pillLeft - S(12));
+
+		dc->SetBkMode(TRANSPARENT);
+		CFont* oldFont = dc->SelectObject(GetFont());
+		dc->SetTextColor(UiTheme::TextPrimary());
+		dc->DrawText(name, textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+		dc->SelectObject(oldFont);
+	}
+
+	if (dc == &memDc)
+	{
+		targetDc->BitBlt(row.left, row.top, row.Width(), row.Height(), &memDc, 0, 0, SRCCOPY);
+		memDc.SelectObject(oldBuffer);
+	}
 }

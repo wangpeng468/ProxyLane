@@ -141,6 +141,8 @@ void CPage1::OnProfileMenu()
     menu.AppendMenu(MF_STRING | (m_bIsTesting ? MF_GRAYED : 0), IDC_BUTTON_PASTE_PROFILE,
         Localization::Get(_T("share.paste")));
     menu.AppendMenu(MF_SEPARATOR);
+    menu.AppendMenu(MF_STRING, CPage1::RenameCustomGroupId,
+        Localization::Get(_T("profile.rename_custom_group")));
     menu.AppendMenu(MF_STRING | (m_cfgls.GetCurSel() == CB_ERR ? MF_GRAYED : 0),
         IDC_BUTTON_DELETE_PROFILE, Localization::Get(_T("profile.delete_action")));
     menu.SetItemIcon(0x2401, CModernPopupMenu::ADD);
@@ -275,6 +277,16 @@ void CPage1::OnCopyProfile()
         for (const auto& field : checkFields)
             value[field.key] = IsDlgButtonChecked(field.id) == BST_CHECKED;
         if (!value["block_ping"].get<bool>()) value.erase("block_ping");
+        if (m_timezoneMode != TIMEZONE_MODE_OFF || !m_manualTimezoneKey.IsEmpty())
+        {
+            value["timezone_mode"] = m_timezoneMode;
+            value["manual_timezone"] = Utf8(m_manualTimezoneKey);
+        }
+        if (m_languageOverrideMode != 0 || !m_manualLanguageTag.IsEmpty())
+        {
+            value["language_override_mode"] = m_languageOverrideMode;
+            value["manual_language_tag"] = Utf8(m_manualLanguageTag);
+        }
         for (const auto& field : ruleFields)
         {
             GetDlgItemText(field.id, text);
@@ -393,6 +405,11 @@ void CPage1::OnPasteProfile()
         for (const auto& field : texts) SetDlgItemText(field.first, field.second);
         for (const auto& field : checkFields)
             CheckDlgButton(field.id, value.value(field.key, false) ? BST_CHECKED : BST_UNCHECKED);
+        m_timezoneMode = value.value("timezone_mode", TIMEZONE_MODE_OFF);
+        m_manualTimezoneKey = Wide(value.value("manual_timezone", std::string()));
+        m_languageOverrideMode = value.value("language_override_mode", 0);
+        m_manualLanguageTag = Wide(value.value("manual_language_tag", std::string()));
+        RefreshTimezoneCheckbox();
         const bool remote = value.at("dns_mode") == 1;
         const bool include = value.at("child_mode") == 1;
         const bool proxy = value.at("target_mode") == 1;

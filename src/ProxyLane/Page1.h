@@ -7,9 +7,19 @@
 #include "ModernUI.h"
 #include "ProxyController.h"
 #include "ProxyProfileStore.h"
+#include "TimezoneCatalog.h"
+#include "TunConflict.h"
 #include "SshAuthControls.h"
+#include "vmess\VmessControls.h"
+#include "vmess\SubscriptionControls.h"
+#include "vmess\CoreManager.h"
+#include "vmess\LatencyProbe.h"
+#include "AsyncSnapshot.h"
+#include "ProxyBadgeOverlay.h"
 #include "RecentApplications.h"
 #include <afxmt.h>
+#include <atomic>
+#include <memory>
 #include <vector>
 
 
@@ -40,9 +50,22 @@ public:
     CSshAuthControls m_sshAuth;
     afx_msg void OnSshAuthChanged();
     afx_msg void OnImportSshKey();
+	CVmessControls m_vmessControls;
+	CSubscriptionControls m_subscriptionControls;
+	afx_msg void OnVmessImportUri();
+	afx_msg void OnVmessViewLog();
+	afx_msg void OnVmessStopCore();
+	afx_msg void OnVmessFieldChanged();
+	afx_msg void OnVmessLayoutChanged();
+	afx_msg void OnSubRefreshClicked();
+	afx_msg void OnSubNodeChanged();
+	afx_msg void OnSubUrlChanged();
+	enum { VmessCoreStateMessage = WM_APP + 52 };
+	afx_msg LRESULT OnVmessCoreStateChanged(WPARAM, LPARAM);
 	CModernButton m_OK;
 	CModernButton m_Cancel;
 	CModernButton m_btnSaveProfile;
+	CModernButton m_btnSaveProfileOnly;
 	CModernButton m_btnProfileMenu;
  CModernButton m_btnAdvanced;
  bool m_advancedOpen = false;
@@ -111,6 +134,20 @@ private:
 	ProxySettingsInfo m_runtimeSettings;
 	CCriticalSection m_runtimeLock;
 	BOOL m_runtimeSettingsValid;
+	ProxyTimezonePayload m_runtimeTimezone;
+	int m_runtimeTimezoneMode = TIMEZONE_MODE_OFF;
+	CString m_runtimeTimezoneKey;
+	int m_timezoneMode;
+	CString m_manualTimezoneKey;
+	int m_languageOverrideMode = 0;
+	CString m_manualLanguageTag;
+	DWORD m_runtimeLanguage = PROXY_LANGUAGE_SYSTEM;
+	int m_runtimeLanguageMode = 0;
+	CString m_runtimeLanguageTag;
+	DWORD m_runtimeLanguageExpires = 0;
+	ULONGLONG m_runtimeRouteRevision = 0;
+	bool m_runtimeRouteChanging = false;
+	bool m_runtimeLanguageRefreshRequested = false;
 	CString m_settingsValidationKey;
 	CString m_settingsValidationName;	// the chain hop a validation error is about
 	CString SettingsValidationMessage() const;
@@ -154,8 +191,56 @@ private:
 	BOOL m_bDisableLLMNR;
 	BOOL m_bDisableMDNS;
 	BOOL m_bHookLanIP;
+	TunConflict::Watcher m_tunWatcher;
+	TunConflict::ActiveAdapter m_tunAcknowledged;
+	bool m_tunWatching = false;
+	bool m_tunDecision = false;
+	bool m_tunFakeIpNotified = false; // Guarded by m_runtimeLock.
+	UINT_PTR m_tunRecoveryGeneration = 0;
+	Vmess::CoreTarget m_tunCoreTarget;
+	bool m_tunCoreTargetValid = false;
+	bool ConfirmTunStart(bool monitored, TunConflict::ActiveAdapter& adapter);
+	void UpdateTunWatch(bool enabled, const TunConflict::ActiveAdapter& adapter = {});
+	void CheckRunningTun();
+	bool RestartTunTransport(const CString& profile, const TunConflict::ActiveAdapter& adapter, bool vmess,
+		bool subscription, const Vmess::SessionEndpoint* endpoint = nullptr);
+	afx_msg LRESULT OnTunRouteChanged(WPARAM generation, LPARAM fromFakeIp);
+	afx_msg LRESULT OnTunRecovered(WPARAM generation, LPARAM succeeded);
 	CProxyController m_proxyController;
 	CProxyProfileStore m_profileStore;
+	std::unique_ptr<Vmess::CoreManager> m_vmessCore;
+	BOOL m_runningVmess = FALSE;
+	BOOL m_runningSubscription = FALSE;
+	Vmess::SubscriptionConfig m_currentSubscription;
+	std::vector<Vmess::SubscriptionNode> m_currentSubNodes;
+	AsyncSnapshot<Vmess::SubscriptionRefreshResult> m_subRefreshQuery;
+	bool m_subRefreshShowPopup = false;
+	CString m_vmessValidationMessage;
+	CString m_lastRunningProfileName;
+	CString m_lastRunningSubName;
+	CString m_lastRunningSubNodeName;
+	CString m_timezoneCoreRouteRevision;
+	CString m_lastRunningSubNodeType;
+	CString m_lastRunningMethod;
+	CString m_lastRunningEndpoint;
+	CString m_lastRunningRouting;
+	bool m_lastRunningIsChain = false;
+	std::atomic<DWORD> m_lastProxyFailureTick{ 0 };
+	std::atomic<int> m_consecutiveProxyFailures{ 0 };
+	std::atomic<bool> m_lastProxyFailureSevere{ false };
+	void SnapshotRunningConnectionDetails(bool isVmess, const Vmess::VmessNode* vmessNode,
+		bool isSubscription, const CString& subName, const Vmess::SubscriptionNode* subNode,
+		const ProxyInfo& proxyInfo, const ProxyChain& chain, const ProxySettingsInfo& settings);
+	CString GetSelectedProtocolType() const;
+	void SelectProtocolType(const CString& type);
+	BOOL IsVmessSelected() const;
+	BOOL IsSubscriptionSelected() const;
+	BOOL ReadAndValidateVmessFromUi(Vmess::VmessNode& outNode);
+	BOOL ResolveSubscriptionTargetFromUi(Vmess::CoreTarget& outTarget, Vmess::SubscriptionNode& outNodeInfo);
+	BOOL EnsureCoreAndResolveProxy(const CString& profileName, const Vmess::CoreTarget& target,
+		LPProxyInfo outProxy, BOOL showErrors, BOOL notifyHotSwitch);
+	void StartSubscriptionRefresh(const CString& profileName, const Vmess::SubscriptionConfig& sub, bool showErrorPopup);
+	void HandleSubscriptionRefreshComplete(const Vmess::SubscriptionRefreshResult& res);
 	int m_activeTab;
 	int m_scrollY;
 	BOOL m_inLayout;
@@ -170,7 +255,8 @@ private:
 	BOOL GetProxySettingsFromUi(LPProxySettingsInfo lpPSI);
 	BOOL ApplyRuntimeSettings();
 	CString GetCurrentProfileName();
-	BOOL SaveCurrentProfile(LPCTSTR profileName = NULL);
+	BOOL SaveCurrentProfile(LPCTSTR profileName = NULL, bool refreshSubscription = true);
+	void SaveEditedProfile(bool apply);
 	void RestoreProfileSelection();
 	void ShowProfileNotice(LPCTSTR primary, LPCTSTR secondary, CStatusLabel::Tone tone);
 	BOOL RefreshProfileNames();
@@ -185,25 +271,70 @@ public:
 
 	BOOL GetSettings(OUT LPProxyInfo lpPI);
 	BOOL LoadProfileByName(LPCTSTR profileName);
+	BOOL SwitchToSavedProfile(LPCTSTR profileName, BOOL hotSwitchIfRunning, BOOL startIfStopped = FALSE);
 	BOOL StartProxy(BOOL showErrors);
 	BOOL StartProxyFromUi();
 	BOOL StopProxy();
 	BOOL IsProxyRunning() const;
+	bool CanAutomaticallyProbeLatency() const;
+	BOOL IsVmessCoreBlockingLaunch(CString* reason = NULL) const;
+	void RecordVmessLaunchedProcess(DWORD pid, ULONGLONG createTime, LPCTSTR name);
+	void RestoreLastSessionState();
+	CProxyBadgeOverlay::BadgeState GetProxyBadgeState();
+	void ReportProxyRuntimeFailure(bool connectingProxy, bool isTcp, DWORD error);
+	void ReportProxyRuntimeTrafficFlow();
+	void ClearProxyRuntimeFailure();
 	CString QuicUdpWarning(); // UI thread: active settings, or selected draft while stopped.
 	BOOL ConfirmDiscardUnsavedChanges();
 	BOOL HasUnsavedProfileChanges() const { return m_profileDirty; }
 	BOOL IsFirstRunGuideActive() const { return m_firstRunGuide; }
 	CString GetSelectedProfileName() { return GetCurrentProfileName(); }
+	BOOL GetTimezoneForProfile(LPCTSTR profileName, int& mode, CString& manualKey) const;
+	BOOL GetLanguageForProfile(const CString& profile, int& mode, CString& tag);
+	BOOL SetLanguageForProfile(const CString& profile, int mode, const CString& tag);
+	BOOL SetRuntimeLanguage(DWORD language, DWORD expires, ULONGLONG routeRevision);
+	BOOL IsRuntimeLanguageRouteCurrent(ULONGLONG routeRevision);
+	BOOL SetTimezoneForProfile(LPCTSTR profileName, int mode, LPCTSTR manualKey);
+	CString GetRunningTimezoneNode() const { return m_timezoneCoreRouteRevision; }
+	BOOL GetRuntimeTimezoneRoute(ProxyInfo& proxy, ProxyChain& chain, ULONGLONG& revision) const;
+	BOOL SetRuntimeTimezonePayload(const ProxyTimezonePayload& payload);
+	void ResetRuntimeTimezoneForRouteChange();
 	CString GetSelectedProfileSummary();
 	// Connection test of the selected profile, mirrored by the applications page.
 	BOOL IsProxyTesting() const { return m_bIsTesting; }
 	CString GetProxyTestStatus(CStatusLabel::Tone& tone) const;
 	CString GetSelectedRecentProfileId();
 	void GetSavedProfileNames(std::vector<CString>& names);
+	struct CustomProfileEntry
+	{
+		CString name;
+		CString typeTag;
+	};
+	enum { RenameCustomGroupId = 0x2470 };
+	afx_msg void OnRenameCustomGroup();
+	CString GetCustomGroupName() const;
+	void SetCustomGroupName(const CString& name);
+	BOOL ClassifyProfile(LPCTSTR profileName, bool& outIsDirect, bool& outIsSubscription, bool& outIsCustom, CString& outTypeTag) const;
+	void GetCustomProfiles(std::vector<CustomProfileEntry>& outEntries) const;
+	BOOL GetSubscriptionNodesForProfile(LPCTSTR profileName, std::vector<Vmess::SubscriptionNode>& outNodes, CString& outSelectedNode) const;
+	BOOL SwitchSubscriptionNode(LPCTSTR profileName, LPCTSTR nodeName, BOOL startIfStopped);
+	BOOL GetSubscriptionProbeInfo(LPCTSTR profileName, std::string& outCachePathUtf8, uint16_t& outLiveApiPort, std::string& outLiveApiSecret) const;
+	struct NativeProbeRoute
+	{
+		CString profileName;
+		ProxyInfo firstHop;
+		ProxyChain chain;
+	};
+	void GetCustomProfileProbeSpec(
+		std::vector<Vmess::CustomMihomoProbeEntry>& outMihomoEntries,
+		std::vector<NativeProbeRoute>& outNativeRoutes) const;
 
 	//重载IProxySettings的成员函数////////////////////////////////////////////
 	BOOL GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI);
 	BOOL GetProxySettings(LPProxySettingsInfo lpPSI);
+	BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload);
+	DWORD GetProxyLanguage() override;
+	BOOL IsSystemProxyIsolationEnabled() override;
 	INT GetProxyChain(const LPPRCClient pPRCC, LPProxyInfo lpHops, INT nCapacity);
 
 	//IProxyTesterCallback
@@ -232,8 +363,12 @@ public:
 	CToggleButton m_btnBlockUDP;
 	CToggleButton m_btnBlockIPv6;
 	CToggleButton m_btnBlockPing;
+	CToggleButton m_btnTimezone;
+	CToggleButton m_btnLanguage;
 	CToolTipCtrl m_blockPingTip;
 	CString m_blockPingTipText;
+	CString m_timezoneHint;
+	void RefreshTimezoneCheckbox();
 	BOOL PreTranslateMessage(MSG* message) override;
 	CToggleButton m_btnDNSLocal;
 	CToggleButton m_btnDNSRemote;
@@ -253,6 +388,9 @@ public:
 	CToggleButton m_radioTabBasic;
 	CToggleButton m_radioTabChild;
 	CToggleButton m_radioTabTarget;
+	CStatic       m_staticWebRtcHint;
+	CModernButton m_btnRecommendOptions;
+	afx_msg void OnApplyRecommendedOptions();
 	CStatusLabel m_staticTestProxy;
 	afx_msg void OnEnChangeEditAddr();
 	afx_msg void OnProfileFieldChanged();
@@ -262,6 +400,7 @@ public:
 	afx_msg void OnCbnEditchangeComboCfgs();
 	afx_msg void OnCfgoptLoad();
 	afx_msg void OnCfgoptSave();
+	afx_msg void OnCfgoptSaveOnly();
 	afx_msg void OnCfgoptDelete();
 	afx_msg void OnProfileMenu();
 	afx_msg void OnImportAllConfig();
@@ -274,6 +413,8 @@ public:
 	afx_msg void OnCbnSelchangeComboCfgs();
 	afx_msg void OnCbnDropdownComboCfgs();
 	afx_msg void OnBnClickedHookChildProcess();
+	afx_msg void OnTimezoneClicked();
+	afx_msg void OnLanguageClicked();
 	void UpdateChildFilterEnable();
 	void UpdateDnsRedirectEnable();
 	BOOL ValidateDnsRedirectSettings(BOOL showError);
@@ -287,4 +428,6 @@ public:
 	void UpdateProxyTestStatus();
 	void UpdateProxyStateUi();
 	void UpdateTransportEnable();
+	BOOL BuildTimezonePayload(ProxyTimezonePayload& payload) const;
+	void ResetAutoLanguageRouteLocked(bool changing = false);
 };

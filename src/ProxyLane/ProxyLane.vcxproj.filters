@@ -98,12 +98,29 @@
     <ClCompile Include="ProxyLaneDlg.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="ProxyBadgeOverlay.cpp"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="ProxyController.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="ProxyProfileStore.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="TunConflict.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="TimezoneCatalog.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="TimezoneProbe.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\VmessConfig.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\CoreCrypto.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\CoreSidecar.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\MihomoApi.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\SubscriptionStore.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\SessionEndpointStore.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\CoreManager.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="vmess\LatencyProbe.cpp"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\api.c"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\loader.c"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\parser.c"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\reader.c"><Filter>源文件</Filter></ClCompile>
+    <ClCompile Include="..\..\third_party\libyaml\src\scanner.c"><Filter>源文件</Filter></ClCompile>
     <ClCompile Include="PackagedAppSupport.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -155,6 +172,18 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="SshAuthControls.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="vmess\VmessConfig.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\CoreCrypto.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\CoreSidecar.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\MihomoApi.h"><Filter>头文件</Filter>
+    <ClInclude Include="vmess\SubscriptionStore.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\SubscriptionControls.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\SessionEndpointStore.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\CoreManager.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\LatencyProbe.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\VmessUiHelpers.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\VmessLogDialog.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="vmess\VmessControls.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="SshKeyStore.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="SshPrivateKey.h"><Filter>Header Files</Filter></ClInclude>
     <ClInclude Include="ChainNodeEditDialog.h">
@@ -217,6 +246,8 @@
     <ClInclude Include="ProxyLaneDlg.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="ProxyBadgeGeometry.h"><Filter>头文件</Filter></ClInclude>
+    <ClInclude Include="ProxyBadgeOverlay.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="ProxyController.h">
       <Filter>头文件</Filter>
     </ClInclude>
@@ -226,6 +257,7 @@
     <ClInclude Include="ProxyProfileStore.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="TimezoneCatalog.h"><Filter>头文件</Filter></ClInclude>
     <ClInclude Include="PackagedAppSupport.h">
       <Filter>头文件</Filter>
     </ClInclude>
@@ -242,6 +274,9 @@
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="BrowserLaunchWatch.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="ProcessTreeProjection.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="ProcessCommandLine.h">

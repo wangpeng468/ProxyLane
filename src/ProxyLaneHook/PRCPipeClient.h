@@ -10,7 +10,7 @@ public:
 	CPRCPipeClient(void);
 	~CPRCPipeClient(void);
 
-	BOOL Connect(LPCTSTR lpszServerName);
+	BOOL Connect(LPCTSTR lpszServerName, DWORD waitTimeoutMs = 20000);
 	BOOL Disconnect();
 	BOOL IsConnected();
 	DWORD GetLastError();
@@ -18,7 +18,8 @@ public:
 	BOOL WritePipe(LPCVOID lpBuf, int size);
 	BOOL ReadPipe(LPVOID lpBuf, int size);
 
-	BOOL GetPRCStartupInfo(LPPRCINFO lpStartupInfo, bool* quicPolicy = NULL, AppLauncherHostInfo* launcher = NULL);
+	BOOL GetPRCStartupInfo(LPPRCINFO lpStartupInfo, bool* quicPolicy = NULL,
+		AppLauncherHostInfo* launcher = NULL, bool* isolateSystemProxy = NULL);
 	BOOL PRCReportQuicStatus(const BrowserQuicPolicy::Report& report);
 
 	BOOL PRCRegisterClient(LPPRCClient lpClientInfo);
@@ -28,6 +29,8 @@ public:
 	BOOL PRCCanProxyMe(LPPRCClientInfo lpCI);
 
 	BOOL PRCGetProxySettingsInfo(LPProxySettingsInfo lpPSI);
+	static BOOL PRCGetProxyTimezoneInfo(LPCTSTR pipeName, LPProxyTimezonePayload payload, DWORD timeoutMs = 1500);
+	static DWORD PRCGetProxyLanguage(LPCTSTR pipeName, DWORD timeoutMs = 1500);
 	BOOL PRCGetProxyInfo(LPPRCClient lpClientInfo, LPProxyInfo lpPI);
 
 	BOOL PRCShouldInjectNewProcess(LPHookNewProcessInfo lphnpi, bool recordOnly = false, bool queryOnly = false, bool* replied = NULL);

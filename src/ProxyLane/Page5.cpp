@@ -7,9 +7,13 @@
 #include "ConfigImport.h"
 #include "MainTab.h"
 #include "Page1.h"
+#include "ProxyLaneDlg.h"
+#include "IniFile.h"
 #include "UpdateRelease.h"
 #include <wininet.h>
 #pragma comment(lib, "wininet.lib")
+
+extern CIniFile g_ini;
 
 IMPLEMENT_DYNAMIC(CPage5, CModernDialog)
 
@@ -92,6 +96,18 @@ BOOL CPage5::OnInitDialog()
  m_downloadLabel.SetFont(&m_uiFont);
  m_downloadLink.Create(L"<a href=\"https://10000.download/\">10000.download</a>", child | WS_TABSTOP, CRect(), this, 0x2529);
  m_downloadLink.SetFont(&m_uiFont);
+ m_badgeToggle.Create(Localization::Get(L"settings.show_proxy_badge"), child | WS_TABSTOP | BS_AUTOCHECKBOX, CRect(), this, 0x252A);
+ m_badgeToggle.SetFont(&m_uiFont);
+ const bool badgeOn = g_ini.GetInt(_T("options"), _T("ShowProxyBadge"), 1) != 0;
+ m_badgeToggle.SetCheck(badgeOn ? BST_CHECKED : BST_UNCHECKED);
+ m_badgeSpeedToggle.Create(Localization::Get(L"settings.show_proxy_badge_speed"), child | WS_TABSTOP | BS_AUTOCHECKBOX, CRect(), this, 0x252B);
+ m_badgeSpeedToggle.SetFont(&m_uiFont);
+ m_badgeSpeedToggle.SetCheck(g_ini.GetInt(_T("options"), _T("ShowProxyBadgeSpeed"), 1) ? BST_CHECKED : BST_UNCHECKED);
+ m_badgeSpeedToggle.EnableWindow(badgeOn ? TRUE : FALSE);
+ m_systemProxyToggle.Create(Localization::Get(L"settings.isolate_system_proxy"),
+  child | WS_TABSTOP | BS_AUTOCHECKBOX, CRect(), this, 0x252C);
+ m_systemProxyToggle.SetFont(&m_uiFont);
+ m_systemProxyToggle.SetCheck(g_ini.GetInt(L"options", L"IsolateSystemProxy", 1) ? BST_CHECKED : BST_UNCHECKED);
  if (m_projectTooltip.GetSafeHwnd()) m_projectTooltip.AddTool(&m_downloadLink, UpdateRelease::SiteUrl);
  for (UINT id : { 0x2521, 0x2522, 0x2526, 0x2527 }) GetDlgItem(id)->SetFont(id == 0x2522 || id == 0x2527 ? &m_smallFont : &m_uiFont);
  if (m_projectTooltip.GetSafeHwnd()) m_projectTooltip.AddTool(&m_storagePath, ConfigStorage::Path());
@@ -129,7 +145,39 @@ BEGIN_MESSAGE_MAP(CPage5, CModernDialog)
  ON_NOTIFY(NM_CLICK, 0x2524, &CPage5::OnUpdateLink)
  ON_NOTIFY(NM_RETURN, 0x2524, &CPage5::OnUpdateLink)
 	ON_CBN_SELCHANGE(IDC_COMBO_LANGUAGE, &CPage5::OnLanguageChanged)
+	ON_BN_CLICKED(0x252A, &CPage5::OnBadgeToggle)
+	ON_BN_CLICKED(0x252B, &CPage5::OnBadgeSpeedToggle)
+	ON_BN_CLICKED(0x252C, &CPage5::OnSystemProxyToggle)
 END_MESSAGE_MAP()
+
+void CPage5::OnBadgeToggle()
+{
+	const bool enabled = (m_badgeToggle.GetCheck() == BST_CHECKED);
+	g_ini.SetInt(_T("options"), _T("ShowProxyBadge"), enabled ? 1 : 0);
+	if (m_badgeSpeedToggle.GetSafeHwnd())
+		m_badgeSpeedToggle.EnableWindow(enabled ? TRUE : FALSE);
+	if (CWnd* mainWnd = AfxGetMainWnd())
+		static_cast<CProxyLaneDlg*>(mainWnd)->SetProxyBadgeEnabled(enabled);
+}
+
+void CPage5::OnBadgeSpeedToggle()
+{
+	const bool enabled = (m_badgeSpeedToggle.GetCheck() == BST_CHECKED);
+	g_ini.SetInt(_T("options"), _T("ShowProxyBadgeSpeed"), enabled ? 1 : 0);
+	if (CWnd* mainWnd = AfxGetMainWnd())
+		static_cast<CProxyLaneDlg*>(mainWnd)->RefreshProxyBadge();
+}
+
+void CPage5::OnSystemProxyToggle()
+{
+	const bool enabled = m_systemProxyToggle.GetCheck() == BST_CHECKED;
+	if (!g_ini.SetInt(L"options", L"IsolateSystemProxy", enabled ? 1 : 0))
+	{
+		const DWORD error = GetLastError();
+		m_systemProxyToggle.SetCheck(enabled ? BST_UNCHECKED : BST_CHECKED);
+		ReportStorageError(error);
+	}
+}
 
 void CPage5::OnLanguageChanged()
 {
@@ -281,7 +329,13 @@ void CPage5::LayoutAboutPage()
  place(IDC_STATIC_LANGUAGE_LABEL, x + pad, y + S(12), inner - S(190), S(20));
  place(IDC_COMBO_LANGUAGE, right - S(172), y + S(7), S(172), S(200));
  m_languageCombo.SetItemHeight(-1, S(24));
- y += S(52); place(0x2531, x, cardTop, width, y - cardTop);
+ y += S(46);
+ place(0x252A, x + pad, y, inner, S(24));
+ y += S(28);
+ place(0x252B, x + pad + S(20), y, inner - S(20), S(24));
+ y += S(28);
+ place(0x252C, x + pad, y, inner, S(24));
+ y += S(34); place(0x2531, x, cardTop, width, y - cardTop);
  y += S(10); cardTop = y;
  const int checkW = buttonWidth(4), textX = x + pad + S(50);
  place(IDC_ABOUT_ICON, x + pad, y + S(12), S(40), S(40));

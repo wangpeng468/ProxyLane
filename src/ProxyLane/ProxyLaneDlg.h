@@ -5,6 +5,7 @@
 
 #include "MainTab.h"
 #include "ModernUI.h"
+#include "ProxyBadgeOverlay.h"
 #include "InstalledApplications.h"
 #include <vector>
 #include <deque>
@@ -22,6 +23,10 @@ public:
 	BOOL ShowBrowserNotification(const CString& name);
 	void HideBrowserNotification();
 	void NotifyShortcutLaunch(const AutomationOptions& options);
+	void SetProxyBadgeEnabled(bool enabled);
+	void RefreshProxyBadge();
+	void ShowTunWarning(const CString& adapter);
+	bool ConfirmTunConflict(const CString& adapter, bool paused);
 
 // 对话框数据
 	enum { IDD = IDD_PROXYLANE_DIALOG };
@@ -38,6 +43,7 @@ protected:
 	HICON m_hInactiveIcon;
 
 	CMainTab m_MainTab;
+	CProxyBadgeOverlay m_badgeOverlay;
 	std::vector<CProxyLaneFileDropTarget*> m_fileDropTargets;
 	CAdminDropOverlay* m_adminDropOverlay;
 	CNormalDropBanner* m_normalDropBanner;
@@ -61,6 +67,14 @@ protected:
 	void ShowTaskbarMenu();
 	void StartProxyFromTaskbarProfile(LPCTSTR profileName);
 	void ShowAndActivate();
+	void LayoutMainContent();
+	afx_msg void OnTunStop();
+	afx_msg void OnTunIgnore();
+	CStatusLabel m_tunWarning;
+	CModernButton m_tunStop, m_tunIgnore;
+	CFont m_tunFont;
+	CString m_tunAdapter;
+	bool m_tunIgnored = false;
 	void FailAutomation(int exitCode);
 	BOOL RefreshProfileCommandServer();
 	BOOL RegisterFileDropTarget(CWnd* window);

@@ -13,5 +13,8 @@ public:
 	BOOL GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI);
 	BOOL GetProxySettings(LPProxySettingsInfo lpPSI);
 	INT GetProxyChain(const LPPRCClient pPRCC, LPProxyInfo lpHops, INT nCapacity);
+	BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload);
+	DWORD GetProxyLanguage() override;
+	BOOL IsSystemProxyIsolationEnabled() override;
 
 };

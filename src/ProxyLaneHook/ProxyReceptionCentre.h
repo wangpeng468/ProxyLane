@@ -22,6 +22,9 @@ public:
 	//重载
 	BOOL GetPRCPipeName(LPSTR lpBuf, int bufsize);
 	BOOL AuthorizeProcessPipeAccess(HANDLE targetProcess);
+	void SetLanguageLaunch(DWORD processId, ULONGLONG createTime) override;
+	DWORD TakeLaunchLanguage(DWORD processId);
+	void CancelLanguageLaunch(DWORD processId, ULONGLONG createTime);
 	IProxyTaskMgr* GetPTMInstance(int type);
 	IProxyDataHandle* GetPDHInstance();
 	void GetTrafficTotals(ULONGLONG& upload, ULONGLONG& download)
@@ -52,6 +55,7 @@ public:
 	BOOL GetUDPClientPortState(UDPLocalProxyAddrInfo *pLPAI);
 	BOOL UnregisterClient(LPPRCClient lpClientInfo);
 	BOOL GetProxySettingsInfo(LPProxySettingsInfo lpPSI);
+	BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload);
 	BOOL GetProxyInfo(LPPRCClient lpClientInfo, LPProxyInfo lpPI);
 
 	BOOL GetClientInfo(SOCKET accepted, LPPRCClient lpClientInfo, BOOL bpop=FALSE);
@@ -114,6 +118,7 @@ private:
 	CTSList<PRCClient> m_RegisteredClient;
 	IProxyProcessRegistry* m_processRegistry; // Borrowed for the GUI/module lifetime.
 	std::map<DWORD, ULONGLONG> m_ReleasedChildren;
+	std::map<DWORD, ULONGLONG> m_languageLaunches;
 	std::map<DWORD, SuspendedChildObservation> m_SuspendedChildObservations;
 	std::map<DWORD, ULONGLONG> m_ProcessedSuspendedChildren;
 	CRITICAL_SECTION m_ReleasedChildrenLock;

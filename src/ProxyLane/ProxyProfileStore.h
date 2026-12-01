@@ -2,6 +2,8 @@
 
 #include "IniFile.h"
 #include "..\ProxyLaneHook\ProxyModule.h"
+#include "vmess\SubscriptionStore.h"
+#include "vmess\VmessConfig.h"
 #include <list>
 #include <vector>
 
@@ -9,6 +11,10 @@
 #define CHILDFILTER_MODE_INCLUDE  1
 #define TARGETFILTER_MODE_BYPASS  0
 #define TARGETFILTER_MODE_PROXY   1
+
+#define TIMEZONE_MODE_OFF 0
+#define TIMEZONE_MODE_AUTO 1
+#define TIMEZONE_MODE_MANUAL 2
 
 struct CfgProxyItem
 {
@@ -31,10 +37,18 @@ struct CfgProxyItem
 	int nTargetFilterMode;
 	int nTransportMode;
 	CString strTransportPsk;
+	int timezoneMode = TIMEZONE_MODE_OFF;
+	CString manualTimezoneKey;
+	int languageOverrideMode = 0;
+	CString manualLanguageTag;
 	// A chain profile (fixed when created) routes through the saved server
 	// profiles in chainHops, in order; its pi is a direct placeholder.
 	BOOL bChain = FALSE;
 	std::vector<CString> chainHops;
+	BOOL bVmess = FALSE;
+	Vmess::VmessNode vmess;
+	BOOL bSubscription = FALSE;
+	Vmess::SubscriptionConfig subscription;
 };
 
 class CProxyProfileStore
@@ -48,6 +62,11 @@ public:
 	BOOL Save(CfgProxyItem& item);
 	// Update only an existing node's connection fields; keep rules and last selection.
 	BOOL SaveConnection(CfgProxyItem& item);
+	// Update only the timezone fields without touching the editor's other draft.
+	BOOL SaveTimezoneSettings(LPCTSTR name, int timezoneMode, LPCTSTR manualTimezoneKey);
+	BOOL SaveLanguageSettings(LPCTSTR name, int mode, const CString& tag);
+	// Atomically updates only SubscriptionData of an existing SUBSCRIPTION profile.
+	BOOL SaveSubscriptionData(LPCTSTR name, const Vmess::SubscriptionConfig& sub);
 	BOOL Delete(LPCTSTR name);
 	void SetLastSelected(LPCTSTR name);
 

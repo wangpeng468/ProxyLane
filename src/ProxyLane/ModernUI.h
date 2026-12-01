@@ -4,6 +4,9 @@
 #include <map>
 #include <vector>
 
+#define WM_NODE_LATENCY_PILL_HIT_TEST (WM_APP + 30)
+#define WM_NODE_LATENCY_REFRESH       (WM_APP + 211)
+
 namespace UiTheme
 {
 	COLORREF WindowBackground();
@@ -285,8 +288,8 @@ protected:
 	DECLARE_MESSAGE_MAP()
 };
 
-// Combo box drawn with the same rounded field look as CSoftEdit. The drop-down
-// list itself stays native; only the closed field and its arrow are painted.
+// Rounded field with a native drop-down list. Plain owner-drawn rows are
+// available when Windows must not paint the selection field on focus changes.
 class CSoftCombo : public CComboBox
 {
 	DECLARE_DYNAMIC(CSoftCombo)
@@ -296,6 +299,10 @@ public:
 
 protected:
 	virtual void PreSubclassWindow();
+	void MeasureItem(LPMEASUREITEMSTRUCT item) override;
+	void DrawItem(LPDRAWITEMSTRUCT item) override;
+	// Reserved right inset (before the dropdown arrow) for custom field widgets.
+	virtual int FieldRightInset() const { return 0; }
 	// Extra painting of the closed field, after its frame and arrow.
 	virtual void PaintField(CDC& dc, const CRect& client) {}
 	afx_msg void OnPaint();
@@ -346,4 +353,62 @@ protected:
 	BOOL m_fieldAccent;
 	CFont m_tagFont;
 	CFont m_detailFont;
+};
+
+// Owner-drawn (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) node/profile selector
+// displaying a colored right-aligned latency pill both in the dropdown rows and closed field.
+class CNodeLatencyCombo : public CSoftCombo
+{
+	DECLARE_DYNAMIC(CNodeLatencyCombo)
+
+public:
+	enum LatencyState
+	{
+		LATENCY_UNKNOWN = 0,
+		LATENCY_OK,
+		LATENCY_TIMEOUT,
+		LATENCY_ERROR
+	};
+
+	struct LatencyInfo
+	{
+		LatencyState state = LATENCY_UNKNOWN;
+		int delayMs = -1;
+		bool refreshing = false;
+	};
+
+	CNodeLatencyCombo();
+	void SetItemKeys(const std::vector<CString>& keys);
+	void SetLatencyMap(const std::map<CString, LatencyInfo>& latencies);
+	void UpdateItemLatency(const CString& key, const LatencyInfo& info);
+	void ClearLatencies();
+	void InvalidatePopupAndField();
+	void SubclassDropdownList();
+	bool HandleDropdownListMouseMessage(const MSG& message);
+
+protected:
+	virtual void PreSubclassWindow();
+	virtual int FieldRightInset() const;
+	virtual void PaintField(CDC& dc, const CRect& client);
+	virtual void MeasureItem(LPMEASUREITEMSTRUCT measureItem);
+	virtual void DrawItem(LPDRAWITEMSTRUCT drawItem);
+	afx_msg int OnCreate(LPCREATESTRUCT createStruct);
+	afx_msg LRESULT OnLatencyPillHitTest(WPARAM message, LPARAM listPoint);
+	afx_msg void OnTimer(UINT_PTR nIDEvent);
+	afx_msg void OnDestroy();
+
+	void UpdateMarqueeTimer();
+	bool HasRefreshingItems() const;
+	int S(int value) const { return UiTheme::ScaleForWindow(m_hWnd, value); }
+	int DrawLatencyPill(CDC& dc, const CString& key, int right, int centerY, BOOL enabled, int itemIndex = -1);
+
+	std::vector<CString> m_itemKeys;
+	std::map<CString, LatencyInfo> m_latencies;
+	CFont m_pillFont;
+	HWND m_subclassedList;
+	BOOL m_marqueeTimerRunning;
+	BOOL m_swallowPillClick;
+	int m_hoveredPillIndex;
+
+	DECLARE_MESSAGE_MAP()
 };
