@@ -1,5 +1,6 @@
 #pragma once
 #include "InstalledApplications.h"
+#include <functional>
 
 #define WM_RECENT_APPLICATIONS_CHANGED (WM_APP + 311)
 
@@ -21,6 +22,7 @@ namespace RecentApplications
 
 	CString DefaultPath();
 	BOOL EnsureProfileId(const CString& profile, CString& id, const CString& path = DefaultPath());
+	BOOL UpdateProfileBinding(const CString& path, const std::function<bool(const CString&)>& edit);
 	BOOL DeleteProfile(const CString& profile, const CString& path = DefaultPath());
 	Entry FromApplication(const InstalledApplications::Application& app, BOOL elevated);
 	BOOL Resolve(const Entry& entry, InstalledApplications::Application& app);

@@ -26,6 +26,9 @@ static CComPtr<IShellLinkW> ReadLink(const CString& path)
 static void Equal(const AutomationOptions& a, const AutomationOptions& b)
 {
     Check(a.profileName == b.profileName && a.targetPath == b.targetPath &&
+        a.proxyMode == b.proxyMode && a.proxyTarget.profileId == b.proxyTarget.profileId &&
+        a.proxyTarget.subscriptionId == b.proxyTarget.subscriptionId && a.proxyTarget.node == b.proxyTarget.node &&
+        a.recentProfileId == b.recentProfileId &&
         a.targetArguments == b.targetArguments && a.initialArguments == b.initialArguments &&
         a.workingDirectory == b.workingDirectory && a.elevated == b.elevated && a.packaged == b.packaged &&
         a.applicationName == b.applicationName && a.shortcut == b.shortcut && a.waitExit == b.waitExit &&
@@ -95,6 +98,34 @@ static void TestArguments()
         ParseCommand(bytes.data(), static_cast<DWORD>(bytes.size()), parsed), "shell metadata codec"); Equal(legacy, parsed);
     Check(ParseAutomationOptions(L"ProxyLane.exe " + BuildAutomationCommandLine(legacy, NULL), parsed, error), "shell CLI forwarding"); Equal(legacy, parsed);
     Check(!ParseAutomationOptions(L"ProxyLane.exe --auto --profile A --run app.exe --show-window 99", parsed, error), "reject invalid show command");
+    AutomationOptions fixed;
+    fixed.enabled = fixed.shortcut = TRUE;
+    fixed.proxyMode = LaunchProxyMode::Fixed;
+    fixed.proxyTarget.profileId = L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    fixed.proxyTarget.subscriptionId = L"subscription-1";
+    fixed.proxyTarget.node = L"香港 Node \"A\"";
+    fixed.recentProfileId = L"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fixed.targetPath = L"app.exe";
+    fixed.initialArguments = L"--test raw";
+    const CString fixedArgs = BuildAutomationCommandLine(fixed, NULL);
+    Check(ParseAutomationOptions(L"ProxyLane.exe " + fixedArgs, parsed, error), "fixed route CLI round-trip");
+    Equal(fixed, parsed);
+    Check(SerializeCommand(fixed, bytes) && reinterpret_cast<const CommandHeader*>(bytes.data())->version == 6 &&
+        ParseCommand(bytes.data(), static_cast<DWORD>(bytes.size()), parsed), "fixed route wire codec");
+    Equal(fixed, parsed);
+    parsed.proxyTarget.node.MakeLower();
+    Check(AutomationCommandKey(fixed) != AutomationCommandKey(parsed) &&
+        CProfileCommandBroker::RuntimeDirectoryKey(fixed) != CProfileCommandBroker::RuntimeDirectoryKey(parsed),
+        "case-sensitive subscription nodes have distinct owners and runtime directories");
+    Check(!ParseAutomationOptions(L"ProxyLane.exe --auto --follow-proxy --profile A --run app.exe", parsed, error) &&
+        !ParseAutomationOptions(L"ProxyLane.exe --auto --follow-proxy --subscription-node A --run app.exe", parsed, error) &&
+        !ParseAutomationOptions(L"ProxyLane.exe --auto --fixed-profile aaaa --run app.exe", parsed, error), "reject mixed or incomplete routing");
+    AutomationOptions unified;
+    unified.enabled = TRUE; unified.proxyMode = LaunchProxyMode::Unified; unified.targetPath = L"app.exe";
+    Check(ParseAutomationOptions(L"ProxyLane.exe " + BuildAutomationCommandLine(unified, NULL), parsed, error), "unified route CLI round-trip");
+    Equal(unified, parsed);
+    Check(SerializeCommand(unified, bytes) && ParseCommand(bytes.data(), static_cast<DWORD>(bytes.size()), parsed), "unified route wire codec");
+    Equal(unified, parsed);
     std::cout << "CLI quoting, launch metadata, notification metadata and released-protocol compatibility: PASS\n";
 }
 
@@ -172,7 +203,8 @@ static void TestLinks(const CString& directory, CString& cachedIcon)
     const CString raw = L"--help \"路径 with spaces\\\"quote\" \"tail\\\\\" --user-data-dir=\"%APPDATA%\\browser-W\"";
     WriteLink(source, appPath, raw, directory, iconPath, 17);
     RecentApplications::Entry entry; entry.app.name = L"Example 中文"; entry.shortcut = source; entry.elevated = TRUE;
-    Check(SUCCEEDED(LaunchShortcut::Create(exported, L"Profile 中文", entry)), "export real shortcut");
+    AutomationOptions route; route.profileName = L"Profile 中文";
+    Check(SUCCEEDED(LaunchShortcut::Create(exported, route, route.profileName, entry)), "export legacy-style shortcut");
     CComPtr<IShellLinkW> link = ReadLink(exported); WCHAR value[32768] = {}; int index = 0;
     Check(SUCCEEDED(link->GetArguments(value, _countof(value))) && CString(value).Find(L" --arguments ") < 0 &&
         CString(value).Find(L" -- " + raw) >= 0, "export keeps environment variables in raw -- tail");
@@ -185,7 +217,8 @@ static void TestLinks(const CString& directory, CString& cachedIcon)
     Check(DeleteFile(source) && LaunchShortcut::Decode(input, target, options) == LaunchShortcut::Decoded, "export independent of source shortcut");
     Check(SetFileAttributes(exported, FILE_ATTRIBUTE_READONLY) != FALSE, "read-only link");
     entry.shortcut.Empty(); entry.app.path = appPath;
-    Check(FAILED(LaunchShortcut::Create(exported, L"Other", entry)), "report write failure");
+    route.profileName = L"Other";
+    Check(FAILED(LaunchShortcut::Create(exported, route, route.profileName, entry)), "report write failure");
     SetFileAttributes(exported, FILE_ATTRIBUTE_NORMAL);
     Check(LaunchShortcut::Decode(input, target, options) == LaunchShortcut::Decoded && options.profileName == L"Profile 中文", "failed export preserves old link");
 
@@ -201,16 +234,25 @@ static void TestLinks(const CString& directory, CString& cachedIcon)
     WriteLink(source, appPath, L"--help");
     Check(LaunchShortcut::Decode(input, target, options) == LaunchShortcut::NotManaged, "ordinary shortcut unchanged");
     entry.app.path = own;
-    Check(FAILED(LaunchShortcut::Create(exported, L"A", entry)), "cannot export ProxyLane as target");
+    Check(FAILED(LaunchShortcut::Create(exported, route, route.profileName, entry)), "cannot export ProxyLane as target");
 
     entry.app.path.Empty(); entry.app.aumid = L"Sample.Package!App"; entry.app.arguments = L"example arguments";
-    Check(SUCCEEDED(LaunchShortcut::Create(exported, L"A", entry)), "export packaged app with cached icon");
+    route.profileName.Empty();
+    route.proxyMode = LaunchProxyMode::Fixed;
+    route.proxyTarget.profileId = L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    Check(SUCCEEDED(LaunchShortcut::Create(exported, route, L"Fixed chain", entry)), "export fixed route packaged app");
     input.path = exported;
     Check(LaunchShortcut::Decode(input, target, options) == LaunchShortcut::Decoded && target.IsPackaged() &&
+        options.proxyMode == LaunchProxyMode::Fixed && options.proxyTarget.profileId == route.proxyTarget.profileId &&
         target.aumid == entry.app.aumid && target.arguments == entry.app.arguments && !options.elevated, "packaged target round-trip");
     link = ReadLink(exported); Check(SUCCEEDED(link->GetIconLocation(value, _countof(value), &index)), "cached icon location"); cachedIcon = value;
     HICON icon = reinterpret_cast<HICON>(LoadImage(NULL, cachedIcon, IMAGE_ICON, 32, 32, LR_LOADFROMFILE));
     Check(icon != NULL, "cached ICO readable by Windows"); DestroyIcon(icon);
+    entry.app.aumid.Empty(); entry.app.path = appPath;
+    route.proxyMode = LaunchProxyMode::Unified; route.proxyTarget = {};
+    Check(SUCCEEDED(LaunchShortcut::Create(exported, route, L"Follow unified proxy", entry)) &&
+        LaunchShortcut::Decode(input, target, options) == LaunchShortcut::Decoded &&
+        options.proxyMode == LaunchProxyMode::Unified && options.profileName.IsEmpty(), "export unified route without pinning a profile");
     std::cout << "Shell links, custom icons, persisted ICO, source independence, write failure and recursion guards: PASS\n";
 }
 

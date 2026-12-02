@@ -50,6 +50,7 @@ public:
 	}
 
 	CPage1* GetPage1() { return &m_page1; }
+	const CPage1* GetPage1() const { return &m_page1; }
 	CPage2* GetPage2() { return &m_page2; }
 	CPage3* GetPage3() { return &m_page3; }
 	CPage4* GetPage4() { return &m_page4; }
@@ -85,6 +86,9 @@ protected:
 	HICON m_brandIcon;
 	CStatusLabel m_sidebarStatus;
 	CStatusLabel m_transientStatus;
+	CModernButton m_replaceChainHop;
+	CModernButton m_retryChain;
+	CPage1::ChainHealth m_sidebarChainHealth = CPage1::ChainHealth::Ready;
 
 	afx_msg void OnPaint();
 	afx_msg BOOL OnEraseBkgnd(CDC* dc);
@@ -92,6 +96,8 @@ protected:
 	afx_msg void OnLButtonDown(UINT flags, CPoint point);
 	afx_msg void OnMouseMove(UINT flags, CPoint point);
 	afx_msg void OnTimer(UINT_PTR eventId);
+	afx_msg void OnReplaceChainHop();
+	afx_msg void OnRetryChain();
 	afx_msg LRESULT OnMouseLeave(WPARAM, LPARAM);
 	afx_msg LRESULT OnFinalizeLayout(WPARAM, LPARAM);
 

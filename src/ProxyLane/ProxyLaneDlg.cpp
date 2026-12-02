@@ -81,6 +81,8 @@ namespace
 		TASKBAR_MENU_OPEN = 1,
 		TASKBAR_MENU_STOP_PROXY,
 		TASKBAR_MENU_EXIT,
+		TASKBAR_MENU_CHAIN_REPLACE,
+		TASKBAR_MENU_CHAIN_RETRY,
 		TASKBAR_MENU_PROFILE_FIRST = 1000
 	};
 
@@ -735,18 +737,19 @@ BOOL CProxyLaneDlg::OnInitDialog()
 	}
 	else
 	{
+		theApp.ActivateUnifiedCommandServer(GetSafeHwnd());
 		ShowWindow(SW_SHOW);
 		RedrawWindow(NULL, NULL,
 			RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 		PostMessage(WM_PRELOAD_APPLICATIONS);
 		// Also acknowledge a normal GUI restart after a complete INI import.
 		theApp.SignalAutomationReady();
-		if (CPage1* page1 = m_MainTab.GetPage1())
-			page1->RestoreLastSessionState();
+		if (theApp.GetAutomationOptions().bootstrapEventName.Left(21) != L"Local\\ProxyLaneImport")
+			m_MainTab.GetPage1()->RestoreLastSessionState();
 	}
 
 	extern CIniFile g_ini;
-	const bool badgeEnabled = !theApp.GetAutomationOptions().enabled &&
+	const bool badgeEnabled = !theApp.GetAutomationOptions().waitExit &&
 		(g_ini.GetInt(_T("options"), _T("ShowProxyBadge"), 1) != 0);
 	m_badgeOverlay.Initialize(
 		[this](DWORD pid) -> bool {
@@ -763,6 +766,7 @@ BOOL CProxyLaneDlg::OnInitDialog()
 				ShowAndActivate();
 		});
 
+	m_MainTab.GetPage3()->EnableAutomaticLatencyProbes();
 	return TRUE;  // 除非将焦点设置到控件，否则返回 TRUE
 }
 
@@ -857,51 +861,40 @@ LRESULT CProxyLaneDlg::OnAutomationStart(WPARAM wParam, LPARAM lParam)
 	if (!options.enabled)
 		return 0;
 
-	CPage1 *page1 = m_MainTab.GetPage1();
-	CPage3 *page3 = m_MainTab.GetPage3();
-	if (!page1 || !page3)
+	CPage1* page1 = m_MainTab.GetPage1();
+	if (!page1)
 	{
 		FailAutomation(AUTOMATION_EXIT_PROXY_START_FAILED);
 		return 0;
 	}
 
-	if (!page1->LoadProfileByName(options.profileName))
+	if (options.proxyMode == LaunchProxyMode::Unified && !theApp.ActivateUnifiedCommandServer(GetSafeHwnd()))
 	{
-		FailAutomation(AUTOMATION_EXIT_PROFILE_INVALID);
+		FailAutomation(AUTOMATION_EXIT_COMMAND_FORWARD_FAILED);
 		return 0;
 	}
 
-	if (!page1->StartProxy(FALSE))
+	const int proxyResult = page1->StartAutomationProxy(options);
+	if (proxyResult != AUTOMATION_EXIT_SUCCESS)
 	{
-		FailAutomation(AUTOMATION_EXIT_PROXY_START_FAILED);
+		FailAutomation(proxyResult);
 		return 0;
 	}
-	if (!RefreshProfileCommandServer() && theApp.RequiresProfileCommandOwnership())
+	if (!RefreshProfileCommandServer() && theApp.RequiresProfileCommandOwnership() &&
+		options.proxyMode != LaunchProxyMode::Unified)
 	{
 		FailAutomation(AUTOMATION_EXIT_COMMAND_FORWARD_FAILED);
 		return 0;
 	}
 
 	AutomationProcessIdentity process = {};
-	AppLaunchResult launchResult = page3->LaunchAutomationApplication(options, options.waitExit ? &process : NULL);
-	if (launchResult != APP_LAUNCH_SUCCESS)
+	const int exitCode = LaunchAutomationTarget(options, process);
+	if (exitCode != AUTOMATION_EXIT_SUCCESS)
 	{
-		int exitCode = AUTOMATION_EXIT_TARGET_INVALID;
-		if (launchResult == APP_LAUNCH_POLICY_BLOCKED)
-			exitCode = AUTOMATION_EXIT_POLICY_BLOCKED;
-		else if (launchResult == APP_LAUNCH_CREATE_PROCESS_FAILED)
-			exitCode = AUTOMATION_EXIT_CREATE_PROCESS_FAILED;
-		else if (launchResult == APP_LAUNCH_UAC_CANCELLED ||
-			launchResult == APP_LAUNCH_ELEVATED_HELPER_FAILED)
-			exitCode = AUTOMATION_EXIT_CREATE_PROCESS_FAILED;
-		else if (launchResult == APP_LAUNCH_INJECTION_FAILED ||
-			launchResult == APP_LAUNCH_PACKAGED_INJECTION_FAILED)
-			exitCode = AUTOMATION_EXIT_INJECTION_FAILED;
 		FailAutomation(exitCode);
 		return 0;
 	}
 
-	if (options.shortcut) NotifyShortcutLaunch(options);
 	theApp.SignalAutomationReady();
 	if (options.waitExit)
 	{
@@ -912,6 +905,29 @@ LRESULT CProxyLaneDlg::OnAutomationStart(WPARAM wParam, LPARAM lParam)
 			PostMessage(WM_AUTOMATION_TARGET_EXITED, 0);
 	}
 	return 0;
+}
+
+int CProxyLaneDlg::LaunchAutomationTarget(const AutomationOptions& options, AutomationProcessIdentity& process)
+{
+	CPage3* page3 = m_MainTab.GetPage3();
+	if (!page3) return AUTOMATION_EXIT_CREATE_PROCESS_FAILED;
+	CPage1* page1 = m_MainTab.GetPage1();
+	if (options.proxyMode != LaunchProxyMode::Named && (!page1 ||
+		page1->IsVmessCoreBlockingLaunch() || page1->GetRunningChainHealth() != CPage1::ChainHealth::Ready))
+		return AUTOMATION_EXIT_PROXY_START_FAILED;
+
+	switch (page3->LaunchAutomationApplication(options, options.waitExit ? &process : NULL))
+	{
+	case APP_LAUNCH_SUCCESS:
+		if (options.shortcut) NotifyShortcutLaunch(options);
+		return AUTOMATION_EXIT_SUCCESS;
+	case APP_LAUNCH_INVALID_TARGET: return AUTOMATION_EXIT_TARGET_INVALID;
+	case APP_LAUNCH_POLICY_BLOCKED: return AUTOMATION_EXIT_POLICY_BLOCKED;
+	case APP_LAUNCH_INJECTION_FAILED:
+	case APP_LAUNCH_PACKAGED_INJECTION_FAILED: return AUTOMATION_EXIT_INJECTION_FAILED;
+	case APP_LAUNCH_CANCELLED: return AUTOMATION_EXIT_CANCELLED;
+	default: return AUTOMATION_EXIT_CREATE_PROCESS_FAILED;
+	}
 }
 
 VOID CALLBACK CProxyLaneDlg::AutomationTargetExited(PVOID context, BOOLEAN)
@@ -937,8 +953,9 @@ BOOL CProxyLaneDlg::RefreshProfileCommandServer()
 		return TRUE;
 	}
 
-	CString profileName = m_MainTab.GetRunningProfileName();
-	return theApp.ActivateProfileCommandServer(profileName, GetSafeHwnd());
+	const CString key = theApp.IsFixedProxyHost() ? AutomationCommandKey(theApp.GetAutomationOptions()) :
+		m_MainTab.GetRunningProfileName();
+	return theApp.ActivateProfileCommandServer(key, GetSafeHwnd());
 }
 
 BOOL CProxyLaneDlg::AddTaskbarIcons()
@@ -957,8 +974,14 @@ CString CProxyLaneDlg::BuildTaskbarTooltip() const
 	CString tooltip = AppVersion::DisplayTitle();
 	if (m_MainTab.IsProxyRunning())
 	{
-		tooltip += Localization::Format(_T("dialog.running_suffix"),
-			static_cast<LPCTSTR>(m_MainTab.GetRunningProfileName()));
+		CString reason;
+		const auto health = m_MainTab.GetPage1()->GetRunningChainHealth(&reason);
+		if (health == CPage1::ChainHealth::Ready)
+			tooltip += Localization::Format(L"dialog.running_suffix", (LPCTSTR)m_MainTab.GetRunningProfileName());
+		else
+			tooltip += L"\n" + Localization::Get(health == CPage1::ChainHealth::Unavailable ?
+				L"profile.chain_unavailable" : L"profile.chain_recovering") + L" · " +
+				(reason.IsEmpty() ? m_MainTab.GetRunningProfileName() : reason);
 	}
 	else
 	{
@@ -969,7 +992,7 @@ CString CProxyLaneDlg::BuildTaskbarTooltip() const
 
 HICON CProxyLaneDlg::GetTaskbarIcon() const
 {
-	return m_MainTab.IsProxyRunning() || !m_hInactiveIcon
+	return (m_MainTab.IsProxyRunning() && m_MainTab.GetPage1()->GetRunningChainHealth() == CPage1::ChainHealth::Ready) || !m_hInactiveIcon
 		? GetIcon(FALSE) : m_hInactiveIcon;
 }
 
@@ -988,6 +1011,7 @@ void CProxyLaneDlg::UpdateTaskbarIcon()
 LRESULT CProxyLaneDlg::OnProxyStatusChanged(WPARAM, LPARAM)
 {
 	if (!m_MainTab.IsProxyRunning()) m_MainTab.GetPage3()->ClearBrowserNotifications();
+	m_MainTab.RefreshSidebarStatus();
 	RefreshProfileCommandServer();
 	UpdateTaskbarIcon();
 	m_badgeOverlay.RefreshNow();
@@ -1011,37 +1035,23 @@ LRESULT CProxyLaneDlg::OnProfileCommandRequest(WPARAM, LPARAM lParam)
 		return 0;
 
 	int exitCode = AUTOMATION_EXIT_COMMAND_FORWARD_FAILED;
-	if (!InterlockedCompareExchange(&request->cancelled, FALSE, FALSE) &&
-		m_MainTab.IsProxyRunning() &&
-		m_MainTab.GetRunningProfileName().CompareNoCase(request->options.profileName) == 0 &&
-		theApp.IsProfileCommandServerActive(request->options.profileName))
+	const AutomationOptions& options = request->options;
+	const CString key = AutomationCommandKey(options);
+	if (!InterlockedCompareExchange(&request->cancelled, FALSE, FALSE))
 	{
-		CPage3* page3 = m_MainTab.GetPage3();
-		if (page3)
+		if ((options.proxyMode == LaunchProxyMode::Unified && theApp.IsUnifiedCommandServerActive()) ||
+			(options.proxyMode == LaunchProxyMode::Fixed && theApp.IsFixedProxyHost() &&
+				theApp.IsProfileCommandServerActive(key)))
 		{
-			AppLaunchResult result = page3->LaunchAutomationApplication(request->options,
-				request->options.waitExit ? &request->process : NULL);
-			switch (result)
-			{
-			case APP_LAUNCH_SUCCESS:
-				exitCode = AUTOMATION_EXIT_SUCCESS;
-				if (request->options.shortcut) NotifyShortcutLaunch(request->options);
-				break;
-			case APP_LAUNCH_INVALID_TARGET:
-				exitCode = AUTOMATION_EXIT_TARGET_INVALID;
-				break;
-			case APP_LAUNCH_POLICY_BLOCKED:
-				exitCode = AUTOMATION_EXIT_POLICY_BLOCKED;
-				break;
-			case APP_LAUNCH_INJECTION_FAILED:
-			case APP_LAUNCH_PACKAGED_INJECTION_FAILED:
-				exitCode = AUTOMATION_EXIT_INJECTION_FAILED;
-				break;
-			default:
-				exitCode = AUTOMATION_EXIT_CREATE_PROCESS_FAILED;
-				break;
-			}
+			CPage1* page1 = m_MainTab.GetPage1();
+			exitCode = page1 ? page1->StartAutomationProxy(options) : AUTOMATION_EXIT_PROXY_START_FAILED;
+			if (exitCode == AUTOMATION_EXIT_SUCCESS)
+				exitCode = LaunchAutomationTarget(options, request->process);
 		}
+		else if (options.proxyMode == LaunchProxyMode::Named && m_MainTab.IsProxyRunning() &&
+			theApp.IsProfileCommandServerActive(key) &&
+			m_MainTab.GetRunningProfileName().CompareNoCase(options.profileName) == 0)
+			exitCode = LaunchAutomationTarget(options, request->process);
 	}
 
 	request->exitCode = exitCode;
@@ -1098,6 +1108,7 @@ HCURSOR CProxyLaneDlg::OnQueryDragIcon()
 
 void CProxyLaneDlg::OnDestroy()
 {
+	theApp.DeactivateUnifiedCommandServer();
 	m_badgeOverlay.Shutdown();
 	if (m_automationWait) UnregisterWaitEx(m_automationWait, INVALID_HANDLE_VALUE);
 	m_automationWait = NULL;
@@ -1218,7 +1229,8 @@ void CProxyLaneDlg::NotifyShortcutLaunch(const AutomationOptions& options)
 	CString name = options.applicationName;
 	if (name.IsEmpty()) name = options.packaged ? options.targetPath : CString(PathFindFileName(options.targetPath));
 	name.Replace(L'\r', L' '); name.Replace(L'\n', L' ');
-	CString profile = options.profileName;
+	CString profile = options.proxyMode == LaunchProxyMode::Named ? options.profileName :
+		m_MainTab.GetPage1()->RunningProxyLabel();
 	profile.Replace(L'\r', L' '); profile.Replace(L'\n', L' ');
 	m_MainTab.AddLogText(0, Localization::Format(L"shortcut.started_log", (LPCTSTR)name, (LPCTSTR)profile));
 	if (IsWindowVisible())
@@ -1305,9 +1317,18 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 
 	if (running)
 	{
-		CString runningText = Localization::Format(_T("tray.running_profile"),
-			static_cast<LPCTSTR>(activeProfile));
-		menu.AppendMenu(MF_STRING | MF_DISABLED | MF_GRAYED, 0, runningText);
+		CString reason;
+		const auto health = page1->GetRunningChainHealth(&reason);
+		const CString runningText = health == CPage1::ChainHealth::Ready ?
+			Localization::Format(L"tray.running_profile", (LPCTSTR)activeProfile) :
+			Localization::Get(health == CPage1::ChainHealth::Unavailable ? L"profile.chain_unavailable" :
+				L"profile.chain_recovering") + L" · " + (reason.IsEmpty() ? activeProfile : reason);
+		menu.AppendMenu(MF_STRING | MF_DISABLED | MF_GRAYED, 0, EscapeMenuText(runningText));
+		if (health == CPage1::ChainHealth::Unavailable)
+		{
+			menu.AppendMenu(MF_STRING, TASKBAR_MENU_CHAIN_REPLACE, Localization::Get(L"profile.chain_replace_hop"));
+			menu.AppendMenu(MF_STRING, TASKBAR_MENU_CHAIN_RETRY, Localization::Get(L"profile.chain_retry"));
+		}
 	}
 
 	struct TrayProfileAction
@@ -1339,6 +1360,9 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 			for (size_t index = 0; index < profiles.size(); ++index)
 			{
 				const CString& profileName = profiles[index];
+				CString chainGroup;
+				if (page1 && page1->GetProfileChainGroup(profileName, chainGroup))
+					continue;
 				const bool isActiveProfile = !activeProfile.IsEmpty() && profileName.CompareNoCase(activeProfile) == 0;
 				bool isDirect = false, isSub = false, isCustom = false;
 				CString typeTag;
@@ -1431,6 +1455,35 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 					subMenus.push_back(std::move(customMenu));
 				}
 			}
+			if (page1)
+			{
+				std::vector<ChainProfileGroup> groups;
+				page1->GetChainGroups(groups);
+				for (const auto& group : groups)
+				{
+					std::vector<CString> members;
+					page1->GetChainGroupMembers(group.id, members);
+					if (group.id.IsEmpty() && members.empty()) continue;
+					auto submenu = std::unique_ptr<CMenu>(new CMenu());
+					if (!submenu->CreatePopupMenu()) continue;
+					bool activeGroup = false;
+					for (const auto& profile : members)
+					{
+						const bool active = running && profile.CompareNoCase(activeProfile) == 0;
+						activeGroup = activeGroup || active;
+						const UINT id = TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(trayActions.size());
+						TrayProfileAction action;
+						action.profileName = profile;
+						trayActions.push_back(action);
+						submenu->AppendMenu(MF_STRING | (active ? MF_CHECKED : 0), id, EscapeMenuText(profile));
+					}
+					if (members.empty())
+						submenu->AppendMenu(MF_STRING | MF_GRAYED, 0, Localization::Get(L"profile.chain_empty_group"));
+					profileMenu.AppendMenu(MF_POPUP | (activeGroup ? MF_CHECKED : 0),
+						reinterpret_cast<UINT_PTR>(submenu->GetSafeHmenu()), EscapeMenuText(group.name));
+					subMenus.push_back(std::move(submenu));
+				}
+			}
 		}
 
 		menu.AppendMenu(MF_POPUP,
@@ -1464,6 +1517,12 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 	{
 		if (page1 && !page1->StopProxy())
 			ShowAndActivate();
+	}
+	else if (command == TASKBAR_MENU_CHAIN_REPLACE || command == TASKBAR_MENU_CHAIN_RETRY)
+	{
+		ShowAndActivate();
+		if (command == TASKBAR_MENU_CHAIN_REPLACE) page1->ReplaceUnavailableChainHop();
+		else page1->RetryRunningChain();
 	}
 	else if (command == TASKBAR_MENU_EXIT)
 	{
@@ -1813,18 +1872,13 @@ void CProxyLaneDlg::LaunchDroppedApplication(const InstalledApplications::Applic
 {
 	CPage1* page1 = m_MainTab.GetPage1();
 	CPage3* page3 = m_MainTab.GetPage3();
-	if (!page1 || !page3 || !page1->IsProxyRunning())
+	if (!page1 || !page3) return;
+	const AppLaunchResult result = page3->LaunchInteractiveApplication(app, elevationMode);
+	if (!page1->IsProxyRunning() && result == APP_LAUNCH_CREATE_PROCESS_FAILED)
 	{
 		m_MainTab.ShowTransientStatus(Localization::Get(_T("dialog.unsaved_drop")), CStatusLabel::TONE_INFO);
 		return;
 	}
-	CString gateReason;
-	if (page1->IsVmessCoreBlockingLaunch(&gateReason))
-	{
-		m_MainTab.ShowTransientStatus(gateReason, CStatusLabel::TONE_WARNING);
-		return;
-	}
-	const AppLaunchResult result = page3->LaunchInteractiveApplication(app, elevationMode);
 	if (result == APP_LAUNCH_POLICY_BLOCKED)
 	{
 		page3->ShowApplicationLaunchResult(app.name, result);

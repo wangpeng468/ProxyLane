@@ -215,43 +215,22 @@ void CPRCTcpServer::OnAccept(int nErrorCode)
 	memset(&psi, 0, sizeof(psi));
 
 	IProxySettings *pProxySettings = m_pGlobalProxy->GetSettingsInstance();
-	if(!pProxySettings->GetProxyInfo(&PRCC, &pisetting))
-	{
-		LogConnectionEvent(IProxyLog::SETTINGS_FAILED, &PRCC, ppszName);
-		closesocket(sClient);
-		return;
-	}
-
-	if (!pProxySettings->GetProxySettings(&psi))
-	{
-		LogConnectionEvent(IProxyLog::SETTINGS_FAILED, &PRCC, ppszName);
-		closesocket(sClient);
-		return;
-	}
-
-	DnsRedirectPolicy::Apply(PRCC, psi, pisetting);
-
-	// A direct (bypassed) connection never uses a chain. A single upstream
-	// costs one call that returns 0 and allocates nothing; a chain is copied
-	// into this module's memory, asking again if it grew in between.
+	// Fetch the first hop and complete route from one runtime revision.
 	ProxyChain chain;
-	if (pisetting.GetProxyType() != PROXYTYPE_NOPROXY)
+	for (;;)
 	{
-		for (;;)
+		INT hops = 0;
+		if (!pProxySettings->GetTcpProxyRoute(&PRCC, &pisetting, &psi, chain.data(), (INT)chain.size(), &hops) || hops < 0)
 		{
-			const INT hops = pProxySettings->GetProxyChain(&PRCC,
-				chain.empty() ? NULL : &chain[0], (INT)chain.size());
-			if (hops < 2)
-			{
-				chain.clear();
-				break;
-			}
-			const BOOL copied = hops <= (INT)chain.size();
-			chain.resize(hops);
-			if (copied)
-				break;
+			LogConnectionEvent(IProxyLog::SETTINGS_FAILED, &PRCC, ppszName);
+			closesocket(sClient);
+			return;
 		}
+		const bool copied = hops <= (INT)chain.size();
+		chain.resize(hops);
+		if (copied) break;
 	}
+	DnsRedirectPolicy::Apply(PRCC, psi, pisetting);
 
 	if (psi.bDisableLLMNR)
 	{

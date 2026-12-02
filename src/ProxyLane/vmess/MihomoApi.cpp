@@ -339,6 +339,19 @@ bool CheckVersion(uint16_t apiPort, const std::string& secret, DWORD timeoutMs)
     return status == 200;
 }
 
+bool CheckSingleSelection(uint16_t apiPort, const std::string& secret,
+    const std::string& group, const std::string& expected, DWORD timeoutMs)
+{
+    int status = 0;
+    std::string body, error;
+    if (!HttpRequestLoopback(apiPort, "GET", "/proxies/" + UrlEncodePathSegment(group),
+            secret, std::string(), status, body, error, timeoutMs) || status != 200)
+        return false;
+    const json state = json::parse(body, nullptr, false);
+    return state.is_object() && state.contains("now") && state["now"] == expected &&
+        state.contains("all") && state["all"] == json::array({expected});
+}
+
 bool ReloadConfigPayload(
     uint16_t apiPort,
     const std::string& secret,

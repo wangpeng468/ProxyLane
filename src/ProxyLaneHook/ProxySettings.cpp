@@ -36,6 +36,15 @@ INT CProxySettings::GetProxyChain(const LPPRCClient pPRCC, LPProxyInfo lpHops, I
 	return 0;
 }
 
+BOOL CProxySettings::GetTcpProxyRoute(const LPPRCClient client, LPProxyInfo proxy, LPProxySettingsInfo settings,
+	LPProxyInfo chain, INT capacity, INT* count)
+{
+	for (auto provider = m_pNext; provider; provider = provider->m_pNext)
+		if (provider->GetTcpProxyRoute(client, proxy, settings, chain, capacity, count))
+			return TRUE;
+	return FALSE;
+}
+
 BOOL CProxySettings::GetProxyTimezoneInfo(LPProxyTimezonePayload payload)
 {
 	if (!payload)

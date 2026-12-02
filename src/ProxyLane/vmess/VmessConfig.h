@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,8 @@ bool ValidateNode(const VmessNode& node, ValidationError& error);
 bool ParseVmessUri(const std::string& uri, VmessNode& outNode, ValidationError& error);
 
 // Builds minimal mihomo bootstrap config (only local SOCKS5 inbound + local controller API, no node credentials).
+void SetMihomoOutboundInterfaceProvider(std::string (*provider)());
+
 bool BuildMihomoBootstrapConfig(
     uint16_t socksPort,
     const std::string& socksUser,
@@ -105,6 +108,29 @@ struct CustomMihomoProbeEntry
     VmessNode vmess;
     std::vector<CustomMihomoProbeEntry> chainHops;
 };
+
+struct ChainSubscriptionSnapshot
+{
+    std::wstring file;
+    std::string path;
+    std::string digest;
+    ~ChainSubscriptionSnapshot();
+};
+
+struct MihomoChainHop
+{
+    CustomMihomoProbeEntry proxy;
+    std::shared_ptr<const ChainSubscriptionSnapshot> subscription;
+    std::string node;
+};
+
+bool BuildMihomoChainConfig(const std::vector<MihomoChainHop>& hops,
+    uint16_t socksPort, const std::string& socksUser, const std::string& socksPass,
+    uint16_t apiPort, const std::string& apiSecret, std::string& config, ValidationError& error,
+    bool allowSingleProbe = false);
+std::string ChainPolicyName(size_t index);
+std::string ChainMemberName(const MihomoChainHop& hop, size_t index);
+std::string ChainRouteIdentity(const std::vector<MihomoChainHop>& hops);
 
 // Builds a minimal mihomo config (no socks-port) to URLTest custom VMESS / plain SOCKS5 / plain HTTP / plain CHAIN entries.
 bool BuildMihomoCustomDelayProbeConfig(

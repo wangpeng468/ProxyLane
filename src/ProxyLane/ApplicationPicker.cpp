@@ -758,15 +758,7 @@ void CApplicationPicker::ChangeRecent(const CString& id, UINT command)
 		// Modal dialogs can refresh the list. Keep owned values, not row references.
 		RecentApplications::Entry entry = m_recentEntries[index]; entry.app.icon = NULL;
 		const CString profile = m_profile, identity = m_profileId;
-		CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
-		if (settings && settings->GetSelectedProfileName() == profile && settings->HasUnsavedProfileChanges())
-		{
-			if (MessageBox(Localization::Get(L"shortcut.save_profile"), Localization::Get(L"shortcut.title"),
-				MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
-			if (RefreshProfileContext() || profile != m_profile || identity != m_profileId ||
-				settings->GetSelectedProfileName() != profile || !settings->SavePendingProfile()) return;
-		}
-		if (LaunchShortcut::PromptCreate(this, profile, entry, [this, profile, identity]() -> BOOL {
+		if (LaunchShortcut::PromptCreate(this, entry, [this, profile, identity]() -> BOOL {
 			return !RefreshProfileContext() && profile == m_profile && identity == m_profileId;
 		})) SetDlgItemText(IDC_APP_STATUS, Localization::Get(L"shortcut.created"));
 		return;

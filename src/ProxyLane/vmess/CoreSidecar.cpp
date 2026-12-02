@@ -460,13 +460,15 @@ bool CoreSidecar::WriteAllToPipe(HANDLE pipe, const std::string& payload)
 bool CoreSidecar::Start(
     const std::wstring& exePath,
     const std::wstring& runtimeDir,
-    const std::wstring& configFilePath)
+    const std::wstring& configFilePath,
+    const std::wstring& safePaths)
 {
     std::wstring cmd = L"\"" + exePath + L"\"";
     if (!runtimeDir.empty())
         cmd += L" -d \"" + runtimeDir + L"\"";
     cmd += L" -f \"" + configFilePath + L"\"";
-    return StartWithCommandLine(exePath, cmd, runtimeDir, std::string(), ResolveDefaultSafePaths(runtimeDir));
+    return StartWithCommandLine(exePath, cmd, runtimeDir, std::string(),
+        safePaths.empty() ? ResolveDefaultSafePaths(runtimeDir) : safePaths);
 }
 
 bool CoreSidecar::StartWithCommandLine(

@@ -13,6 +13,18 @@ namespace
 
 using nlohmann::json;
 
+std::string (*s_outboundInterfaceProvider)() = nullptr;
+
+std::string SerializeMihomoConfig(json& config)
+{
+    if (s_outboundInterfaceProvider)
+    {
+        const auto name = s_outboundInterfaceProvider();
+        if (!name.empty()) config["interface-name"] = name;
+    }
+    return config.dump();
+}
+
 std::string TrimAscii(const std::string& s)
 {
     size_t start = 0;
@@ -543,6 +555,11 @@ bool ParseVmessUri(const std::string& uri, VmessNode& outNode, ValidationError& 
     return true;
 }
 
+void SetMihomoOutboundInterfaceProvider(std::string (*provider)())
+{
+    s_outboundInterfaceProvider = provider;
+}
+
 bool BuildMihomoBootstrapConfig(
     uint16_t socksPort,
     const std::string& socksUser,
@@ -559,7 +576,7 @@ bool BuildMihomoBootstrapConfig(
 
     config["proxies"] = json::array();
     config["rules"] = json::array({ "MATCH,REJECT" });
-    outConfig = config.dump();
+    outConfig = SerializeMihomoConfig(config);
     return true;
 }
 
@@ -657,7 +674,7 @@ bool BuildMihomoVmessConfig(
     rules.push_back("MATCH,PL-SELECT");
     config["rules"] = rules;
 
-    outConfig = config.dump();
+    outConfig = SerializeMihomoConfig(config);
     return true;
 }
 
@@ -699,7 +716,7 @@ bool BuildMihomoSubscriptionConfig(
     });
     config["rules"] = json::array({ "MATCH,PL-SELECT" });
 
-    outConfig = config.dump();
+    outConfig = SerializeMihomoConfig(config);
     return true;
 }
 
@@ -734,7 +751,7 @@ bool BuildMihomoProviderTestConfig(
         }) },
         { "rules", json::array({ "MATCH,PL-SELECT" }) }
     };
-    outConfig = config.dump();
+    outConfig = SerializeMihomoConfig(config);
     return true;
 }
 
@@ -778,7 +795,7 @@ bool BuildMihomoDelayProbeConfig(
         }) },
         { "rules", json::array({ "MATCH,PL-SELECT" }) }
     };
-    outConfig = config.dump();
+    outConfig = SerializeMihomoConfig(config);
     return true;
 }
 
@@ -909,8 +926,106 @@ bool BuildMihomoCustomDelayProbeConfig(
         }) },
         { "rules", json::array({ "MATCH,PL-CUSTOM" }) }
     };
-    outConfig = config.dump();
+    outConfig = SerializeMihomoConfig(config);
     return true;
+}
+
+std::string ChainPolicyName(size_t index)
+{
+    return "PL-CHAIN-" + std::to_string(index + 1);
+}
+
+std::string ChainMemberName(const MihomoChainHop& hop, size_t index)
+{
+    return ChainPolicyName(index) + "-NODE-" + (hop.subscription ? hop.node : "");
+}
+
+static std::string ExactNodeFilter(const std::string& name)
+{
+    std::string filter = "\\A";
+    for (const char ch : name)
+    {
+        if (ch == '`') // Mihomo splits filters on literal backticks.
+            filter += "\\x60";
+        else
+        {
+            if (strchr("\\.^$|?*+()[]{}", ch))
+                filter += '\\';
+            filter += ch;
+        }
+    }
+    return filter + "\\z";
+}
+
+static bool BuildChainProxies(const std::vector<MihomoChainHop>& hops, json& config, ValidationError& error,
+    bool allowSingleProbe = false)
+{
+    error.code = "profile.chain_invalid_hop";
+    if (hops.empty() || (hops.size() == 1 && !allowSingleProbe)) return false;
+    json proxies = json::array(), groups = json::array(), providers = json::object();
+    for (size_t i = 0; i < hops.size(); ++i)
+    {
+        const auto& hop = hops[i];
+        const std::string group = ChainPolicyName(i);
+        const std::string member = ChainMemberName(hop, i);
+        const std::string dialer = i ? ChainPolicyName(i - 1) : "";
+        json selector = {{"name", group}, {"type", "select"}, {"empty-fallback", "REJECT"}};
+        if (hop.subscription)
+        {
+            if (hop.node.empty() || HasControlChars(hop.node) ||
+                hop.subscription->path.empty() || HasControlChars(hop.subscription->path))
+                return false;
+            const std::string provider = group + "-FILE";
+            providers[provider] = {
+                {"type", "file"}, {"path", hop.subscription->path},
+                {"filter", ExactNodeFilter(hop.node)},
+                {"health-check", {{"enable", false}}},
+                {"override", {{"dialer-proxy", dialer}, {"additional-prefix", group + "-NODE-"}}}
+            };
+            selector["use"] = json::array({ provider });
+        }
+        else
+        {
+            json proxy;
+            if (hop.proxy.type == CustomMihomoProbeEntry::CHAIN ||
+                !BuildSingleCustomProxyJson(hop.proxy, member, dialer, proxy))
+                return false;
+            proxies.push_back(std::move(proxy));
+            selector["proxies"] = json::array({ member });
+        }
+        groups.push_back(std::move(selector));
+    }
+    config["proxies"] = std::move(proxies);
+    config["proxy-providers"] = std::move(providers);
+    config["proxy-groups"] = std::move(groups);
+    config["rules"] = json::array({ "NETWORK,UDP,REJECT", "MATCH," + ChainPolicyName(hops.size() - 1) });
+    error = {};
+    return true;
+}
+
+bool BuildMihomoChainConfig(const std::vector<MihomoChainHop>& hops,
+    uint16_t socksPort, const std::string& socksUser, const std::string& socksPass,
+    uint16_t apiPort, const std::string& apiSecret, std::string& config, ValidationError& error, bool allowSingleProbe)
+{
+    config.clear();
+    json object;
+    if (!BuildMihomoBaseObject(socksPort, socksUser, socksPass, apiPort, apiSecret, object, error) ||
+        !BuildChainProxies(hops, object, error, allowSingleProbe))
+        return false;
+    config = SerializeMihomoConfig(object);
+    return true;
+}
+
+std::string ChainRouteIdentity(const std::vector<MihomoChainHop>& hops)
+{
+    json identity;
+    ValidationError error;
+    if (!BuildChainProxies(hops, identity, error))
+        return {};
+    for (size_t i = 0; i < hops.size(); ++i)
+        if (hops[i].subscription)
+            identity["proxy-providers"][ChainPolicyName(i) + "-FILE"]["path"] = hops[i].subscription->digest;
+    return identity.dump();
 }
 
 std::string SerializeNodeJson(const VmessNode& node)

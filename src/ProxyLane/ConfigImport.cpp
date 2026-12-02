@@ -5,7 +5,11 @@
 #include "AutomationOptions.h"
 #include "ProxyProfileStore.h"
 #include "ProfileIniSection.h"
+#include "vmess/CoreCrypto.h"
+#include "vmess/VmessUiHelpers.h"
+#include "vmess/CoreManager.h"
 #include <set>
+#include <algorithm>
 
 namespace
 {
@@ -125,8 +129,11 @@ UINT Validate(const CString& text, const CString& path)
         port.Trim();
         const bool validPort = !port.IsEmpty() && port.GetLength() <= 5 &&
             port.SpanIncluding(L"0123456789") == port && _wtoi(port) > 0 && _wtoi(port) <= 65535;
-        const bool valid = !item.strName.IsEmpty() && store.Load(item) &&
-            (item.pi.GetProxyType() == PROXYTYPE_NOPROXY || validPort) &&
+        const bool loaded = !item.strName.IsEmpty() && store.Load(item);
+        const bool subscription = !item.strName.IsEmpty() &&
+            ini.GetString(section, L"Type").CompareNoCase(L"SUBSCRIPTION") == 0;
+        const bool valid = (subscription || (loaded && (item.bChain || item.bVmess ||
+            item.pi.GetProxyType() == PROXYTYPE_NOPROXY || validPort))) &&
             (transport.IsEmpty() || transport.CompareNoCase(L"PLAIN") == 0 || transport.CompareNoCase(L"GONC_TLS_PSK") == 0);
         if (!valid) invalid += L"\r\n" + (item.strName.IsEmpty() ? section : item.strName);
         else ++count;
@@ -155,6 +162,9 @@ ConfigImport::Pending::~Pending()
     if (child.hProcess) CloseHandle(child.hProcess);
     if (ready) CloseHandle(ready);
     if (!staged.IsEmpty()) DeleteFile(staged);
+    if (!keepReboundCaches)
+        for (const auto& id : reboundCaches)
+            Vmess::DeleteSubscriptionCache((LPCTSTR)ConfigStorage::Directory(destination), id);
 }
 bool ConfigImport::Pending::Prepare(const CString& path, CString& error)
 {
@@ -171,6 +181,7 @@ bool ConfigImport::Pending::Prepare(const CString& path, CString& error)
         staged = destination + L".import-" + token + L".tmp";
         WriteNew(staged, contents);
         profiles = Validate(text, staged);
+        CheckChainReferences();
         if (hadPrevious)
         {
             SYSTEMTIME now; GetLocalTime(&now);
@@ -182,6 +193,90 @@ bool ConfigImport::Pending::Prepare(const CString& path, CString& error)
     catch (DWORD code) { error = ErrorText(code); }
     catch (const CString& message) { error = message; }
     catch (...) { error = Localization::Get(L"import.failed"); }
+    return false;
+}
+
+void ConfigImport::Pending::CheckChainReferences()
+{
+    CIniFile ini; ini.SetIniFileName(staged);
+    CProxyProfileStore store(ini);
+    std::vector<CString> names;
+    if (!store.ListNames(names)) throw Localization::Get(L"import.invalid");
+    preflightIssues.Empty();
+    subscriptionsToRebind.clear();
+    chains = 0;
+    auto flagSubscription = [&](const CString& name) {
+        if (std::find(subscriptionsToRebind.begin(), subscriptionsToRebind.end(), name) != subscriptionsToRebind.end()) return;
+        subscriptionsToRebind.push_back(name);
+        preflightIssues += Localization::Format(L"experience.import_broken_sub", (LPCTSTR)name) + L"\r\n";
+    };
+    for (const auto& name : names)
+    {
+        CfgProxyItem item{};
+        item.strName = name;
+        if (!store.Load(item))
+        {
+            if (ini.GetString(ProfileIniSection::FromName(name), L"Type").CompareNoCase(L"SUBSCRIPTION") == 0)
+                flagSubscription(name);
+            continue;
+        }
+        if (!item.bChain) continue;
+        ++chains;
+        ResolvedProxyChain route;
+        CString error, affected;
+        if (store.ResolveProfileChain(item, route, error, affected)) continue;
+        for (size_t i = 0; i < item.chainHops.size(); ++i)
+        {
+            const auto& hop = item.chainHops[i];
+            if (ini.GetString(ProfileIniSection::FromName(hop), L"Type").CompareNoCase(L"SUBSCRIPTION") != 0) continue;
+            CfgProxyItem source{};
+            source.strName = hop;
+            if (!store.Load(source) || (error == L"profile.chain_node_unavailable" && i < item.chainNodes.size() &&
+                item.chainNodes[i] == affected)) flagSubscription(hop);
+        }
+        const CString detail = affected.IsEmpty() ? Localization::Get(error) : affected;
+        preflightIssues += Localization::Format(L"experience.import_chain_issue", (LPCTSTR)name, (LPCTSTR)detail) + L"\r\n";
+    }
+}
+
+bool ConfigImport::Pending::RebindSubscription(const CString& profile, const CString& url, CString& error)
+{
+    try
+    {
+        if (std::find(subscriptionsToRebind.begin(), subscriptionsToRebind.end(), profile) == subscriptionsToRebind.end()) return false;
+        if (Read(staged) != contents) throw DWORD(ERROR_INVALID_DATA);
+        CIniFile ini; ini.SetIniFileName(staged); ini.staging = true;
+        const CString section = ProfileIniSection::FromName(profile);
+        CfgProxyItem existing{};
+        existing.strName = profile;
+        CProxyProfileStore(ini).Load(existing);
+        Vmess::SubscriptionConfig sub = existing.subscription;
+        if (!Vmess::GenerateRandomHex(16, sub.id)) throw DWORD(ERROR_GEN_FAILURE);
+        sub.url = VmessUi::ToUtf8(url);
+        sub.refreshPending = false;
+        const CString base = ConfigStorage::Directory(destination);
+        reboundCaches.push_back(sub.id);
+        auto refreshed = Vmess::RefreshSubscription(VmessUi::ToUtf8(profile), sub.id, sub.url,
+            (LPCTSTR)base, (LPCTSTR)(base + L"\\core-runtime"), Vmess::ResolveDefaultCorePath());
+        if (!refreshed.ok || refreshed.nodes.empty()) throw Localization::Get(L"experience.import_rebind_failed");
+        if (std::none_of(refreshed.nodes.begin(), refreshed.nodes.end(),
+            [&](const Vmess::SubscriptionNode& node) { return node.name == sub.selectedNode; }))
+            sub.selectedNode = refreshed.nodes.front().name;
+        sub.lastResult = "OK";
+        sub.lastUpdate = refreshed.timestamp;
+        std::string serialized = Vmess::SerializeSubscriptionJson(sub), encrypted;
+        const bool protectedData = Vmess::DpapiProtectBase64(serialized, encrypted);
+        if (!serialized.empty()) SecureZeroMemory(&serialized[0], serialized.size());
+        if (!protectedData || !ini.SetString(section, L"SubscriptionData", VmessUi::FromUtf8(encrypted)))
+            throw DWORD(ERROR_WRITE_FAULT);
+        WritePrivateProfileString(NULL, NULL, NULL, staged);
+        contents = Read(staged);
+        CheckChainReferences();
+        return true;
+    }
+    catch (DWORD code) { error = ErrorText(code); }
+    catch (const CString& message) { error = message; }
+    catch (...) { error = Localization::Get(L"experience.import_rebind_failed"); }
     return false;
 }
 bool ConfigImport::Pending::PrepareStorageSwitch(bool portable, CString& error)
@@ -214,6 +309,7 @@ bool ConfigImport::Pending::ArmRestart(CString& error)
     try
     {
         if (!switchStorage) {
+            if (!preflightIssues.IsEmpty()) throw preflightIssues;
             ConfigStorage::Lock lock(destination); if (!lock.Valid()) throw GetLastError();
             if (Exists(destination) != hadPrevious) throw DWORD(ERROR_RETRY);
             if (hadPrevious) {
@@ -233,6 +329,7 @@ bool ConfigImport::Pending::ArmRestart(CString& error)
         return true;
     }
     catch (DWORD code) { error = ErrorText(code); }
+    catch (const CString& message) { error = message; }
     catch (...) { error = Localization::Get(L"import.failed"); }
     return false;
 }
@@ -295,7 +392,11 @@ void ConfigImport::Pending::FinishAfterShutdown()
     {
         CloseHandle(child.hThread); child.hThread = NULL;
         HANDLE handles[] = {ready, child.hProcess};
-        if (WaitForMultipleObjects(2, handles, FALSE, 30000) == WAIT_OBJECT_0) return;
+        if (WaitForMultipleObjects(2, handles, FALSE, 30000) == WAIT_OBJECT_0)
+        {
+            keepReboundCaches = changed;
+            return;
+        }
     }
     // This is only the new, explicitly prepared replacement GUI, never a user application.
     if (WaitForSingleObject(child.hProcess, 0) != WAIT_OBJECT_0)

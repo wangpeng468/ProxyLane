@@ -13,6 +13,9 @@
 #include "AppVersion.h"
 #include "AppLauncher.h"
 #include "ShellUrlLaunch.h"
+#include "TunConflict.h"
+#include "vmess/VmessConfig.h"
+#include "vmess/VmessUiHelpers.h"
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -71,7 +74,7 @@ BOOL CProxyLaneApp::PrepareAutomationCommandReceiver()
 {
 	if (!m_automationOptions.enabled)
 		return TRUE;
-	if (!m_profileCommandBroker.AcquireLaunchGate(m_automationOptions.profileName))
+	if (!m_profileCommandBroker.AcquireLaunchGate(AutomationCommandKey(m_automationOptions)))
 	{
 		m_automationExitCode = AUTOMATION_EXIT_COMMAND_FORWARD_FAILED;
 		return FALSE;
@@ -107,6 +110,13 @@ BOOL CProxyLaneApp::ActivateProfileCommandServer(
 	return m_profileCommandBroker.StartServer(profileName, notifyWindow);
 }
 
+BOOL CProxyLaneApp::ActivateUnifiedCommandServer(HWND notifyWindow)
+{
+	AutomationOptions options;
+	options.proxyMode = LaunchProxyMode::Unified;
+	return m_unifiedCommandBroker.StartServer(AutomationCommandKey(options), notifyWindow);
+}
+
 void CProxyLaneApp::DeactivateProfileCommandServer()
 {
 	m_profileCommandBroker.StopServer();
@@ -124,6 +134,7 @@ void CProxyLaneApp::ReleaseAutomationLaunchGate()
 
 int CProxyLaneApp::ExitInstance()
 {
+	m_unifiedCommandBroker.StopServer();
 	m_profileCommandBroker.StopServer();
 	m_profileCommandBroker.ReleaseLaunchGate();
 	if (m_configImport)
@@ -164,6 +175,10 @@ BOOL CProxyLaneApp::InitInstance()
 	InitCommonControlsEx(&InitCtrls);
 
 	CWinApp::InitInstance();
+	Vmess::SetMihomoOutboundInterfaceProvider([]() -> std::string {
+		TunConflict::ActiveAdapter adapter;
+		return TunConflict::Read(adapter) ? VmessUi::ToUtf8(adapter.outboundInterface) : std::string();
+	});
 	ProcessArchitecture::ProcessInfo selfArchitecture;
 	if (!ProcessArchitecture::Query(GetCurrentProcess(), selfArchitecture))
 	{

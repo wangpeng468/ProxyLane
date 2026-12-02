@@ -13,7 +13,19 @@ enum AutomationExitCode
 	AUTOMATION_EXIT_INJECTION_FAILED = 7,
 	AUTOMATION_EXIT_ARCH_FORWARD_FAILED = 8,
 	AUTOMATION_EXIT_COMMAND_FORWARD_FAILED = 9,
-	AUTOMATION_EXIT_POLICY_BLOCKED = 10
+	AUTOMATION_EXIT_POLICY_BLOCKED = 10,
+	AUTOMATION_EXIT_ROUTE_INVALID = 11,
+	AUTOMATION_EXIT_CANCELLED = 12
+};
+
+enum class LaunchProxyMode { Named, Unified, Fixed };
+
+struct LaunchProxyTarget
+{
+	CString profileId;
+	CString subscriptionId;
+	CString node;
+	bool IsValid() const;
 };
 
 struct AutomationOptions
@@ -29,6 +41,9 @@ struct AutomationOptions
 	BOOL enabled;
 	BOOL showHelp;
 	CString profileName;
+	LaunchProxyMode proxyMode = LaunchProxyMode::Named;
+	LaunchProxyTarget proxyTarget;
+	CString recentProfileId;
 	CString targetPath;
 	CString applicationName;
 	CString initialArguments;
@@ -44,6 +59,7 @@ struct AutomationOptions
 	CString shellPipe; // Shell runas helper already owns the requested elevated token.
 };
 
+CString AutomationCommandKey(const AutomationOptions& options);
 BOOL ParseAutomationOptions(
 	LPCWSTR commandLine,
 	AutomationOptions& options,

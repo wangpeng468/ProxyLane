@@ -33,17 +33,20 @@ namespace UiTheme
 
 	COLORREF BorderSoft()        { return RGB(231, 235, 241); }
 
-	namespace
+	bool EnsureGdiplus()
 	{
-		void EnsureGdiplus()
+		// Started once and left to the OS at process exit.
+		static ULONG_PTR token = 0;
+		if (!token)
 		{
-			// Started once and left to the OS at process exit.
-			static ULONG_PTR token = 0;
-			if (token) return;
 			Gdiplus::GdiplusStartupInput input;
 			Gdiplus::GdiplusStartup(&token, &input, NULL);
 		}
+		return token != 0;
+	}
 
+	namespace
+	{
 		Gdiplus::Color ToColor(COLORREF color)
 		{
 			return Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color));

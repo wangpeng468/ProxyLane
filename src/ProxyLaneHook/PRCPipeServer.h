@@ -3,6 +3,7 @@
 #include "TSSTL.h"
 #include "PRCXServer.h"
 #include "structinfo.h"
+#include <atomic>
 #include <map>
 #include <string>
 
@@ -54,7 +55,7 @@ private:
 
 	HANDLE m_hNoThreadEvent;
 	LONG m_dwThreadCount;
-	BOOL m_bExitThread;
+	std::atomic<bool> m_bExitThread{false};
 	INT  m_threadstatus;
 	HANDLE m_hTestEvent;
 	HANDLE m_hMainThread;

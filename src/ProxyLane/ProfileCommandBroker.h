@@ -46,6 +46,7 @@ public:
 	BOOL StartServer(LPCTSTR profileName, HWND notifyWindow);
 	void StopServer();
 	BOOL IsServerActive(LPCTSTR profileName = NULL) const;
+	static CString RuntimeDirectoryKey(const AutomationOptions& options);
 
 private:
 	static DWORD WINAPI ServerThreadProc(LPVOID context);

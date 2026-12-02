@@ -12,6 +12,18 @@ int BrowserLaunchWatchTestsMain()
 #define VERIFY(x) if (!check((x), __LINE__)) return 1
 	VERIFY(Supported(L"C:\\Apps\\msedge.exe") && Supported(L"C:/Apps/CHROME.EXE"));
 	VERIFY(!Supported(L"C:\\msedge.exe\\helper.exe") && !Supported(L"msedgewebview2.exe") && !Supported(L"firefox.exe"));
+	std::wstring elevatedCommandLine = L"\"C:\\Program Files\\Chrome\\chrome.exe\" --profile-directory=Default -- https://example.com";
+	VERIFY(EnsureElevatedBrowserLaunchSwitch(L"C:\\Program Files\\Chrome\\chrome.exe", elevatedCommandLine));
+	VERIFY(elevatedCommandLine == L"\"C:\\Program Files\\Chrome\\chrome.exe\" --do-not-de-elevate --profile-directory=Default -- https://example.com");
+	elevatedCommandLine = L"chrome.exe --do-not-de-elevate -- https://example.com";
+	VERIFY(EnsureElevatedBrowserLaunchSwitch(L"chrome.exe", elevatedCommandLine));
+	VERIFY(elevatedCommandLine == L"chrome.exe --do-not-de-elevate -- https://example.com");
+	elevatedCommandLine = L"chrome.exe -- https://example.com/--do-not-de-elevate";
+	VERIFY(EnsureElevatedBrowserLaunchSwitch(L"chrome.exe", elevatedCommandLine));
+	VERIFY(elevatedCommandLine == L"chrome.exe --do-not-de-elevate -- https://example.com/--do-not-de-elevate");
+	elevatedCommandLine = L"firefox.exe https://example.com";
+	VERIFY(EnsureElevatedBrowserLaunchSwitch(L"firefox.exe", elevatedCommandLine));
+	VERIFY(elevatedCommandLine == L"firefox.exe https://example.com");
 	VERIFY(ObservationMs == 2500);
 	VERIFY(Classify(L"") == Unknown);
 	VERIFY(Classify(L"\"C:\\Apps\\chrome.exe\" --user-data-dir=\"my --type=utility\" https://example/--type=renderer") == Main);

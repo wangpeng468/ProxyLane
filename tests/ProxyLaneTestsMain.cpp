@@ -24,12 +24,17 @@ int ProcessActionsTestsMain();
 int AsyncSnapshotTestsMain();
 int ProcessRegistryTestsMain();
 int BrowserLaunchWatchTestsMain();
+int ProcessTreeProjectionTestsMain();
 int UdpBlockLogLimiterTestsMain();
 int UdpBlockLogProbe(const char* output);
 int ExitProcessCleanupTestsMain();
 int ScopedProcessSuspensionTestsMain();
 int TrafficStatisticsTestsMain();
 int SshSessionLifetimeTestsMain();
+int VmessCoreTestsMain();
+int ProxyBadgeGeometryTestsMain();
+int TimezonePayloadTestsMain();
+int TunConflictTestsMain();
 
 int DetourHooksTestsMain();
 
@@ -38,6 +43,9 @@ int DetourHooksTestCase(const char* name);
 int main(int argc, char** argv)
 {
     if (DohWakeupTestsMain() != 0) return 1;
+    if (VmessCoreTestsMain() != 0) return 1;
+    if (ProxyBadgeGeometryTestsMain() != 0) return 1;
+    if (TimezonePayloadTestsMain() != 0) return 1;
     if (SshSessionLifetimeTestsMain() != 0) return 1;
     if (argc == 2 && std::strcmp(argv[1], "--update-release") == 0)
         return UpdateReleaseTestsMain();
@@ -48,6 +56,7 @@ int main(int argc, char** argv)
     if (MonitorLogFormatTestsMain() != 0) return 1;
 	if (argc == 3 && std::strcmp(argv[1], "--detours-case") == 0)
 		return DetourHooksTestCase(argv[2]);
+	if (TunConflictTestsMain() != 0) return 1;
 	if (ProcessArchitectureTestsMain() != 0) return 1;
 	if (DetourHooksTestsMain() != 0) return 1;
 	if (TrafficStatisticsTestsMain() != 0)
@@ -85,6 +94,7 @@ int main(int argc, char** argv)
 	if (ProcessRegistryTestsMain() != 0)
 		return 1;
 	if (BrowserLaunchWatchTestsMain() != 0) return 1;
+	if (ProcessTreeProjectionTestsMain() != 0) return 1;
 	if (UdpBlockLogLimiterTestsMain() != 0)
 		return 1;
 	if (ExitProcessCleanupTestsMain() != 0)

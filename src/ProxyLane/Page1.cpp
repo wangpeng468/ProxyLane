@@ -1,7 +1,9 @@
-﻿// Page1.cpp : 实现文件
+// Page1.cpp : 实现文件
 //
 
 #include "stdafx.h"
+#include "ExperienceDialog.h"
+#include "AppProxyBinding.h"
 #include "ConfigStorage.h"
 #include "SshProfile.h"
 #include "ProxyLane.h"
@@ -11,7 +13,6 @@
 #include "../ProxyLaneHook/DohPolicy.h"
 #include "ProxyTestResultDialog.h"
 #include "ProxyTestError.h"
-#include "ChainNodeEditDialog.h"
 #include "ChainProgressPresentation.h"
 #include "MainTab.h"
 #include "Page2.h"
@@ -193,6 +194,15 @@ BEGIN_MESSAGE_MAP(CPage1, CModernDialog)
 	ON_BN_CLICKED(IDC_BUTTON_SAVE_PROFILE, &CPage1::OnCfgoptSave)
 	ON_BN_CLICKED(IDC_BUTTON_SAVE_PROFILE_ONLY, &CPage1::OnCfgoptSaveOnly)
 	ON_BN_CLICKED(IDC_BUTTON_PROFILE_MENU, &CPage1::OnProfileMenu)
+	ON_MESSAGE(WM_APP + 325, &CPage1::OnManagedChainTestResult)
+	ON_CBN_DROPDOWN(0x24B0, &CPage1::OnScopeDropdown)
+	ON_CBN_SELCHANGE(0x24B0, &CPage1::OnScopeSelected)
+	ON_CBN_EDITCHANGE(0x24B0, &CPage1::OnScopeNameEdited)
+	ON_BN_CLICKED(0x24B1, &CPage1::OnManageChainGroups)
+	ON_BN_CLICKED(0x24B2, &CPage1::OnNewChainProfile)
+	ON_BN_CLICKED(0x24B3, &CPage1::OnRenameProfile)
+	ON_BN_CLICKED(0x24B4, &CPage1::OnCfgoptDelete)
+	ON_BN_CLICKED(0x24B6, &CPage1::OnReplaceChainExit)
 	ON_COMMAND(IDC_BUTTON_IMPORT_CONFIG, &CPage1::OnImportAllConfig)
 	ON_COMMAND(IDC_BUTTON_COPY_PROFILE, &CPage1::OnCopyProfile)
 	ON_COMMAND(IDC_BUTTON_PASTE_PROFILE, &CPage1::OnPasteProfile)
@@ -247,6 +257,8 @@ BEGIN_MESSAGE_MAP(CPage1, CModernDialog)
 	ON_BN_CLICKED(IDC_RADIO_TARGETFILTER_BYPASS, &CPage1::OnProfileFieldChanged)
 	ON_BN_CLICKED(IDC_RADIO_TARGETFILTER_PROXY, &CPage1::OnProfileFieldChanged)
 	ON_COMMAND(IDC_BUTTON_DELETE_PROFILE, &CPage1::OnCfgoptDelete)
+	ON_COMMAND(0x2436, &CPage1::OnRenameProfile)
+	ON_COMMAND(CPage1::CopyChainCommandId, &CPage1::OnCopyChain)
 	ON_CBN_SELCHANGE(IDC_COMBO_CFGS, &CPage1::OnCbnSelchangeComboCfgs)
 	ON_CBN_DROPDOWN(IDC_COMBO_CFGS, &CPage1::OnCbnDropdownComboCfgs)
 	ON_BN_CLICKED(IDC_CHECK_HOOKCHILDPROCESS, &CPage1::OnBnClickedHookChildProcess)
@@ -298,6 +310,29 @@ BOOL CPage1::OnInitDialog()
 			control.SetWindowPos(after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 			after = &control;
 		};
+		m_configScope.Create(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+			CBS_DROPDOWN | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS, CRect(), this, 0x24B0);
+		m_configScope.SetFont(&m_uiFont);
+		COMBOBOXINFO scopeInfo = {sizeof(scopeInfo)};
+		if (::GetComboBoxInfo(m_configScope, &scopeInfo)) ::SendMessage(scopeInfo.hwndItem, EM_SETREADONLY, TRUE, 0);
+		order(m_configScope);
+		m_chainConfigLabel.Create(Localization::Get(L"experience.chain"), WS_CHILD | SS_CENTERIMAGE | SS_NOPREFIX,
+			CRect(), this, 0x24B5);
+		m_chainConfigLabel.SetFont(&m_uiFont);
+		CModernButton* tools[] = {&m_manageChainGroups, &m_newChain, &m_renameChain, &m_deleteChain};
+		LPCTSTR labels[] = {L"experience.manage", L"experience.new_chain", L"experience.rename", L"experience.delete"};
+		for (int i = 0; i < _countof(tools); ++i)
+		{
+			tools[i]->Create(Localization::Get(labels[i]), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, CRect(), this, 0x24B1 + i);
+			tools[i]->SetFont(&m_uiFont);
+			tools[i]->SetVisualStyle(CModernButton::STYLE_SECONDARY);
+			tools[i]->SetBackdropColor(UiTheme::Surface());
+			order(*tools[i]);
+		}
+		m_replaceExit.Create(Localization::Get(L"experience.replace_exit"), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+			CRect(), this, 0x24B6);
+		m_replaceExit.SetFont(&m_uiFont);
+		m_replaceExit.SetVisualStyle(CModernButton::STYLE_SECONDARY);
         m_chainView.Create(this, 0x2405);
         m_chainView.SetFont(&m_uiFont);
         m_chainView.onAction = [this](CChainRouteView::Action action, int from, int to) {
@@ -324,10 +359,10 @@ BOOL CPage1::OnInitDialog()
 	m_btnProfileMenu.SetVisualStyle(CModernButton::STYLE_SECONDARY);
 	UpdateProxyStateUi();
 
+	m_cbProxyType.AddString(Localization::Get(L"profile.tag_subscription"));
 	m_cbProxyType.AddString(_T("NOPROXY"));
 	m_cbProxyType.AddString(_T("SOCKS5"));
 	m_cbProxyType.AddString(_T("VMESS"));
-	m_cbProxyType.AddString(Localization::Get(L"profile.tag_subscription"));
 	m_cbProxyType.AddString(L"SSH");
 	m_cbProxyType.AddString(_T("HTTP"));
 	m_cbTransport.AddString(Localization::Get(_T("transport.plain")));
@@ -367,8 +402,17 @@ BOOL CPage1::OnInitDialog()
 		const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
 		if (!cfgDir.IsEmpty())
 		{
-			opts.sessionStorePath = std::wstring(static_cast<LPCWSTR>(cfgDir)) + L"\\vmess-session.json";
-			opts.runtimeDir = std::wstring(static_cast<LPCWSTR>(cfgDir)) + L"\\core-runtime";
+			const std::wstring configRoot(static_cast<LPCWSTR>(cfgDir));
+			opts.runtimeDir = configRoot + L"\\core-runtime";
+			opts.sessionStorePath = configRoot + L"\\vmess-session.json";
+			if (theApp.IsFixedProxyHost())
+			{
+				const CString key = CProfileCommandBroker::RuntimeDirectoryKey(theApp.GetAutomationOptions());
+				if (key.IsEmpty()) return FALSE;
+				// Mihomo resolves the shared subscription directory beside its own runtime directory.
+				opts.runtimeDir += L"-fixed-" + std::wstring(static_cast<LPCWSTR>(key));
+				opts.sessionStorePath = opts.runtimeDir + L"\\vmess-session.json";
+			}
 		}
 		m_vmessCore.reset(new Vmess::CoreManager(opts));
 		HWND hwnd = m_hWnd;
@@ -545,6 +589,8 @@ void CPage1::LayoutSettingsPage()
 	// Selected combo fields should line up with the edit controls.
 	m_cfgls.SetItemHeight(-1, fieldH - S(6));
 	m_cfgls.SetItemHeight(0, S(40));
+	m_configScope.SetItemHeight(-1, fieldH - S(6));
+	m_configScope.SetItemHeight(0, S(40));
 	m_cbProxyType.SetItemHeight(-1, fieldH - S(6));
 	m_cbTransport.SetItemHeight(-1, fieldH - S(6));
 
@@ -559,39 +605,53 @@ void CPage1::LayoutSettingsPage()
 		const int saveOnlyW = max(S(68), textWidth(IDC_BUTTON_SAVE_PROFILE_ONLY) + S(24));
 		const int saveOnlyX = saveX - gap - saveOnlyW;
 		const int buttonX = showSaveOnly ? saveOnlyX : saveX;
-		const int inlineLeft = x0 + S(228);
+		const int manageWidth = textWidth(0x24B1) + S(28);
+		const int manageX = x0 + contentW - manageWidth;
+		CRect titleRect(0, 0, 0, 0);
+		if (CWnd* title = GetDlgItem(IDC_STATIC_PAGE_TITLE))
+		{
+			title->GetWindowRect(&titleRect);
+			ScreenToClient(&titleRect);
+		}
+		const int firstInlineX = titleRect.left + textWidth(IDC_STATIC_PAGE_TITLE) + S(16);
+		const int inlineFieldsWidth = labelW + S(8) + S(205) + gap;
+		const int inlineLeft = max(firstInlineX, min(x0 + S(228), buttonX - inlineFieldsWidth));
 		// Decide on the width without the scroll bar, otherwise showing the bar
 		// can push this row down, which in turn keeps the bar visible.
 		const int barWidth = (GetStyle() & WS_VSCROLL) ? ::GetSystemMetrics(SM_CXVSCROLL) : 0;
-		const BOOL inlineProfile = buttonX + barWidth - gap - (inlineLeft + labelW + S(8)) >= S(120);
+		const BOOL inlineProfile = firstInlineX + inlineFieldsWidth <= buttonX + barWidth;
 		const int rowY = inlineProfile ? S(10) : y;
-		if (CWnd* title = GetDlgItem(IDC_STATIC_PAGE_TITLE))
+		const int manageY = rowY + fieldH + S(4);
+		if (!titleRect.IsRectEmpty())
 		{
-			CRect titleRect;
-			title->GetWindowRect(&titleRect);
-			ScreenToClient(&titleRect);
-			const int titleRight = inlineProfile ? inlineLeft - S(12) : x0 + contentW;
+			const int titleRight = inlineProfile ? inlineLeft - gap : x0 + contentW;
 			place(IDC_STATIC_PAGE_TITLE, titleRect.left, S(4), max(0, titleRight - titleRect.left), S(36));
 			if (CWnd* subtitle = GetDlgItem(IDC_STATIC_PAGE_SUBTITLE))
 			{
 				CRect subtitleRect;
 				subtitle->GetWindowRect(&subtitleRect);
 				ScreenToClient(&subtitleRect);
-				place(IDC_STATIC_PAGE_SUBTITLE, subtitleRect.left, S(38), subtitleRect.Width(), S(18));
+				const int subtitleRight = inlineProfile ? manageX - gap : x0 + contentW;
+				place(IDC_STATIC_PAGE_SUBTITLE, subtitleRect.left, S(38), subtitleRight - subtitleRect.left, S(18));
 			}
 		}
 		const int left = inlineProfile ? inlineLeft : x0 + S(2);
 		place(IDC_STATIC_CONFIG_LABEL, left, rowY + (fieldH - labelH) / 2, labelW, labelH);
 		const int comboX = left + labelW + S(8);
-		place(IDC_COMBO_CFGS, comboX, rowY, buttonX - gap - comboX, S(260));
+		const int comboWidth = buttonX - gap - comboX;
+		place(0x24B0, comboX, rowY, comboWidth, S(260));
+		place(0x24B1, manageX, manageY, manageWidth, fieldH);
+		m_manageChainGroups.ShowWindow(SW_SHOWNA);
+		m_configScope.SetDroppedWidth(max(comboWidth, S(360)));
 		// Rows carry a detail line; give the list room for addresses.
 		m_cfgls.SetDroppedWidth(max(buttonX - gap - comboX, S(360)));
 		if (showSaveOnly)
 			place(IDC_BUTTON_SAVE_PROFILE_ONLY, saveOnlyX, rowY, saveOnlyW, fieldH);
 		place(IDC_BUTTON_SAVE_PROFILE, saveX, rowY, saveW, fieldH);
 		place(IDC_BUTTON_PROFILE_MENU, menuX, rowY, menuW, fieldH);
-		y = inlineProfile ? S(62) : y + fieldH + S(12);
+		y = manageY + fieldH + gap;
 	}
+	m_cfgls.ShowWindow(m_chainMode ? SW_SHOWNA : SW_HIDE);
 
 	// Proxy server card.
 	const int serverTop = y;
@@ -617,7 +677,7 @@ void CPage1::LayoutSettingsPage()
 		}
 		const UINT serverIds[] = { IDC_STATIC_TYPE_LABEL, IDC_CB_PROXYTYPE, IDC_STATIC_HOST_LABEL,
 			IDC_EDIT_ADDR, IDC_STATIC_PORT_LABEL, IDC_EDIT_PORT, 0x2402 };
-		const UINT chainIds[] = { 0x2405, 0x2406 };
+		const UINT chainIds[] = { 0x2405, 0x2406, 0x24B2, 0x24B3, 0x24B4, 0x24B5, 0x24B6 };
 		for (int i = 0; i < _countof(serverIds); ++i)
 			if (CWnd* control = GetDlgItem(serverIds[i]))
 				control->ShowWindow(m_chainMode ? SW_HIDE : SW_SHOW);
@@ -631,13 +691,28 @@ void CPage1::LayoutSettingsPage()
 			for (int i = 0; i < _countof(optionalIds); ++i)
 				if (CWnd* control = GetDlgItem(optionalIds[i]))
 					control->ShowWindow(SW_HIDE);
-            // Size cards to their font/content, with Add centred on the frame's
-            // title (9..29 DIP), and retain the compact footer gap.
-            const int listH = m_chainView.PreferredHeight();
-            const int addW = textWidth(0x2406) + S(30);
-            place(0x2406, innerX + innerW - addW, serverTop + S(19) - fieldH / 2, addW, fieldH);
+			const int listH = m_chainView.PreferredHeight();
+			const int chainLabelW = textWidth(0x24B5) + gap;
+			const int newW = max(S(105), textWidth(0x24B2) + S(12));
+			const int renameW = max(S(72), textWidth(0x24B3) + S(12));
+			const int deleteW = max(S(62), textWidth(0x24B4) + S(12));
+			const int commandsW = newW + renameW + deleteW + 2 * gap;
+			const bool wrapCommands = innerW < chainLabelW + S(125) + commandsW + gap;
+			const int pickerW = min(S(250), innerW - chainLabelW - (wrapCommands ? 0 : commandsW + gap));
+			place(0x24B5, innerX, row, chainLabelW, fieldH);
+			place(IDC_COMBO_CFGS, innerX + chainLabelW, row, pickerW, S(240));
+			if (wrapCommands) row += fieldH + gap;
+			const int actionsX = wrapCommands ? innerX : innerX + chainLabelW + pickerW + gap;
+			place(0x24B2, actionsX, row, newW, fieldH);
+			place(0x24B3, actionsX + newW + gap, row, renameW, fieldH);
+			place(0x24B4, actionsX + newW + renameW + 2 * gap, row, deleteW, fieldH);
+			row += fieldH + S(8);
             place(0x2405, innerX, row, innerW, listH);
             row += listH + S(4);
+			const int addW = max(S(90), textWidth(0x2406) + S(24));
+			place(0x2406, innerX, row, addW, fieldH);
+			place(0x24B6, innerX + addW + gap, row, max(S(118), textWidth(0x24B6) + S(18)), fieldH);
+			row += fieldH + S(6);
 		}
 		const int typeW = S(104), portW = S(64), endpointGap = S(8);
 		const int advancedW = textWidth(0x2402) + S(16);
@@ -665,8 +740,7 @@ void CPage1::LayoutSettingsPage()
 			for (int i = 0; i < _countof(advancedIds); ++i)
 				if (CWnd* control = GetDlgItem(advancedIds[i]))
 					control->ShowWindow(SW_HIDE);
-			row += rowStep;
-			row = m_subscriptionControls.Layout(innerX, row, m_scrollY, innerW, gapX, labelH, fieldH);
+			row = m_subscriptionControls.Layout(innerX, row, m_scrollY, innerW, typeW + endpointGap, gapX, labelH, fieldH);
 			row = m_vmessControls.Layout(false, true, innerX, row, m_scrollY, innerW, gapX, labelH, fieldH);
 		}
 		else
@@ -960,7 +1034,8 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 		return FALSE;
 
 	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
-	if (!m_runtimeSettingsValid)
+	if (!m_runtimeSettingsValid || m_switchingChainTransport ||
+		(m_runtimeIsChain && (m_runtimeRouteChanging || pPRCC->sType == SOCK_DGRAM)))
 		return FALSE;
 
 	*lpPI = m_ProxyInfo;
@@ -1035,7 +1110,14 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 		}
 	}
 
-	return TRUE;
+	return !m_runtimeChainUnavailable || lpPI->GetProxyType() == PROXYTYPE_NOPROXY;
+}
+
+BOOL CPage1::GetTcpProxyRoute(const LPPRCClient client, LPProxyInfo proxy, LPProxySettingsInfo settings,
+	LPProxyInfo chain, INT capacity, INT* count)
+{
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	return IProxySettings::GetTcpProxyRoute(client, proxy, settings, chain, capacity, count);
 }
 
 INT CPage1::GetProxyChain(const LPPRCClient pPRCC, LPProxyInfo lpHops, INT nCapacity)
@@ -1292,16 +1374,21 @@ BOOL CPage1::GetSettings(OUT LPProxyInfo lpPI)
 	return TRUE;
 }
 
-BOOL CPage1::GetRoute(LPProxyInfo first, ProxyChain* chain)
+BOOL CPage1::GetRoute(LPProxyInfo first, ProxyChain* chain, ResolvedProxyChain* details)
 {
 	chain->clear();
+	if (details) *details = {};
 	if (!m_chainMode)
         return GetSettings(first) && ApplyDohSettings(*first);
 
+	CfgProxyItem item{};
+	item.chainHops = m_chainHops;
+	item.chainNodes = m_chainNodes;
+	ResolvedProxyChain resolved;
 	m_settingsValidationName.Empty();
-	if (!m_profileStore.ResolveChain(m_chainHops, *chain, m_settingsValidationKey,
-		m_settingsValidationName))
+	if (!m_profileStore.ResolveProfileChain(item, resolved, m_settingsValidationKey, m_settingsValidationName))
 		return FALSE;
+	*chain = std::move(resolved.native);
 	for (size_t i = 0; i < chain->size(); ++i)
 	{
 		if ((*chain)[i].reserved == PROXY_TRANSPORT_GONC_TLS_PSK && !ProxySupportsOptionalModules())
@@ -1312,10 +1399,97 @@ BOOL CPage1::GetRoute(LPProxyInfo first, ProxyChain* chain)
 			return FALSE;
 		}
 	}
-	*first = chain->front();
+	if (chain->empty())
+	{
+		*first = ProxyInfo{};
+		first->strProxyType = L"SUBSCRIPTION";
+	}
+	else
+		*first = chain->front();
     if (!ApplyDohSettings(*first)) return FALSE;
-    chain->front() = *first;
+    if (!chain->empty()) chain->front() = *first;
+	if (details) *details = std::move(resolved);
     return TRUE;
+}
+
+BOOL CPage1::PrepareChainCore(const CString& name, const ResolvedProxyChain& route,
+	LPProxyInfo proxy, BOOL showErrors, BOOL hotSwitch)
+{
+	if (route.managed.empty()) return TRUE;
+	Vmess::CoreTarget target;
+	target.kind = Vmess::CoreTarget::Kind::Chain;
+	target.chain = route.managed;
+	const auto identity = Vmess::ChainRouteIdentity(target.chain);
+	if (!identity.empty())
+		Vmess::ComputeBufferSha256Hex(identity.data(), identity.size(), target.chainIdentity);
+	const ProxyInfo settings = *proxy;
+	if (!EnsureCoreAndResolveProxy(name, target, proxy, showErrors, hotSwitch))
+		return FALSE;
+	proxy->dohEnabled = settings.dohEnabled;
+	proxy->dohUrl = settings.dohUrl;
+	proxy->dohBootstrap = settings.dohBootstrap;
+	proxy->dohBlockIPv6 = settings.dohBlockIPv6;
+	return TRUE;
+}
+
+Vmess::ChainProbeRequest CPage1::MakeChainProbe(const CString& name, ResolvedProxyChain route, bool download)
+{
+	Vmess::ChainProbeRequest request;
+	request.name = VmessUi::ToUtf8(name);
+	std::string identity;
+	if (!route.managed.empty())
+		identity = Vmess::ChainRouteIdentity(route.managed);
+	else for (const auto& hop : route.native)
+	{
+		// ProxyInfo string buffers can contain unused bytes after the terminator.
+		const char* fields[] = {hop.strProxyType.szbuf, hop.strProxyHost.szbuf, hop.strProxyUser.szbuf,
+			hop.strProxyPass.szbuf, hop.strTransportPsk.szbuf, hop.strSshKeyFile.szbuf,
+			hop.strSshKeyDigest.szbuf, hop.dohUrl.szbuf, hop.dohBootstrap.szbuf};
+		const DWORD values[] = {static_cast<DWORD>(hop.nProxyPort), hop.reserved, hop.sshAuth,
+			hop.dohEnabled, static_cast<DWORD>(hop.dohBlockIPv6)};
+		identity.append(reinterpret_cast<const char*>(values), sizeof(values));
+		for (const char* field : fields) identity.append(field, strlen(field) + 1);
+	}
+	if (!identity.empty())
+	{
+		Vmess::ComputeBufferSha256Hex(identity.data(), identity.size(), request.routeKey);
+		SecureZeroMemory(&identity[0], identity.size());
+	}
+	request.managed = std::move(route.managed);
+	request.measure = [native = std::move(route.native), download](const Vmess::SessionEndpoint& endpoint, HANDLE cancel) {
+		ProxyInfo local{};
+		const ProxyInfo* hops = native.data();
+		int count = static_cast<int>(native.size());
+		if (endpoint.IsValid())
+		{
+			local.strProxyType = L"SOCKS5";
+			local.strProxyHost = L"127.0.0.1";
+			local.nProxyPort = endpoint.port;
+			local.strProxyUser = VmessUi::FromUtf8(endpoint.user);
+			local.strProxyPass = VmessUi::FromUtf8(endpoint.pass);
+			hops = &local;
+			count = 1;
+		}
+		Vmess::ChainProbeMeasurement result;
+		MeasureProxyChainHttps(hops, count, download, cancel, &result.elapsed, &result.bytes, &result.limited);
+		return result;
+	};
+	return request;
+}
+
+Vmess::ChainProbeRequest CPage1::GetChainProbeRequest(const CString& profile, bool download) const
+{
+	CfgProxyItem item{};
+	item.strName = profile;
+	ResolvedProxyChain route;
+	CString error, name;
+	if (!m_profileStore.Load(item) || !item.bChain || !m_profileStore.ResolveProfileChain(item, route, error, name))
+	{
+		Vmess::ChainProbeRequest failed;
+		failed.name = VmessUi::ToUtf8(profile);
+		return failed;
+	}
+	return MakeChainProbe(profile, std::move(route), download);
 }
 
 BOOL CPage1::ApplyDohSettings(ProxyInfo& proxy)
@@ -1361,6 +1535,8 @@ void CPage1::OnBnClickedOk()
 
 BOOL CPage1::StartProxyFromUi()
 {
+	if (theApp.IsFixedProxyHost())
+		return StartAutomationProxy(theApp.GetAutomationOptions()) == AUTOMATION_EXIT_SUCCESS;
 	// Explicit enable buttons and tray actions remember the startup profile;
 	// automation and application launches use StartProxy directly.
 	if (m_proxyController.IsRunning())
@@ -1376,31 +1552,168 @@ BOOL CPage1::LoadProfileByName(LPCTSTR profileName)
 	if (!profileName || !profileName[0])
 		return FALSE;
 
-	int index = m_cfgls.FindStringExact(-1, profileName);
-	if (index == CB_ERR)
-		return FALSE;
-
 	CfgProxyItem item;
-	m_cfgls.GetLBText(index, item.strName);
+	int index = m_cfgls.FindStringExact(-1, profileName);
+	item.strName = profileName;
+	if (index != CB_ERR) m_cfgls.GetLBText(index, item.strName);
 	if (!m_profileStore.Load(item))
 		return FALSE;
 
+	return SelectSavedProfile(item);
+}
+
+BOOL CPage1::SelectSavedProfile(CfgProxyItem& item)
+{
+	int index = m_cfgls.FindStringExact(-1, item.strName);
+	if (index == CB_ERR) index = m_cfgls.AddString(item.strName);
+	if (index < 0) return FALSE;
 	m_cfgls.SetCurSel(index);
 	UILoadCfg(&item);
 	return TRUE;
 }
 
+int CPage1::StartAutomationProxy(const AutomationOptions& options)
+{
+	const BOOL running = IsProxyRunning();
+	if (running && options.proxyMode != LaunchProxyMode::Fixed) return AUTOMATION_EXIT_SUCCESS;
+	LaunchProxyTarget target = options.proxyTarget;
+	auto lookup = AppProxyBinding::Lookup::Missing;
+	if (options.proxyMode == LaunchProxyMode::Unified)
+		lookup = AppProxyBinding::ReadUnified(target);
+	else if (options.proxyMode == LaunchProxyMode::Fixed)
+		lookup = AppProxyBinding::Lookup::Found;
+
+	if (lookup == AppProxyBinding::Lookup::Invalid) return AUTOMATION_EXIT_ROUTE_INVALID;
+	if (lookup == AppProxyBinding::Lookup::Found)
+	{
+		CfgProxyItem item{};
+		if (!AppProxyBinding::LoadProfile(target, item))
+			return AUTOMATION_EXIT_ROUTE_INVALID;
+		if (running)
+		{
+			if (g_MainTab->GetRunningRecentProfileId() != target.profileId ||
+				m_lastRunningSubNodeName != target.node) return AUTOMATION_EXIT_ROUTE_INVALID;
+			if (item.bSubscription)
+			{
+				std::vector<Vmess::SubscriptionNode> nodes;
+				CString unused;
+				if (!GetSubscriptionNodesForProfile(item.strName, nodes, unused) ||
+					std::count_if(nodes.begin(), nodes.end(), [&](const Vmess::SubscriptionNode& node) {
+						return node.name == item.subscription.selectedNode;
+					}) != 1) return AUTOMATION_EXIT_ROUTE_INVALID;
+			}
+			return AUTOMATION_EXIT_SUCCESS;
+		}
+		if (!SelectSavedProfile(item)) return AUTOMATION_EXIT_ROUTE_INVALID;
+		if (item.bSubscription)
+		{
+			const auto count = std::count_if(m_currentSubNodes.begin(), m_currentSubNodes.end(),
+				[&](const Vmess::SubscriptionNode& node) { return node.name == item.subscription.selectedNode; });
+			if (count != 1 || m_subscriptionControls.GetSelectedNodeName() != target.node)
+				return AUTOMATION_EXIT_ROUTE_INVALID;
+		}
+	}
+	else
+	{
+		const CString name = options.proxyMode == LaunchProxyMode::Named ? options.profileName :
+			ProfileIniSection::FromReference(g_ini.GetString(L"options", L"lastselected"));
+		if (!LoadProfileByName(name))
+			return options.proxyMode == LaunchProxyMode::Named ? AUTOMATION_EXIT_PROFILE_INVALID : AUTOMATION_EXIT_ROUTE_INVALID;
+	}
+	return StartProxy(FALSE) ? AUTOMATION_EXIT_SUCCESS : AUTOMATION_EXIT_PROXY_START_FAILED;
+}
+
+void CPage1::RememberUnifiedProxy()
+{
+	if (!theApp.IsUnifiedCommandServerActive()) return;
+	LaunchProxyTarget target;
+	if (!AppProxyBinding::MakeTarget(m_lastRunningProfileName, m_lastRunningSubNodeName, target) ||
+		!AppProxyBinding::SaveUnified(target))
+		g_MainTab->AddLogText(0, L"Could not save the last active unified proxy.\r\n");
+}
+
+CString CPage1::RunningProxyLabel() const
+{
+	if (m_lastRunningSubNodeName.IsEmpty()) return m_lastRunningProfileName;
+	return m_lastRunningProfileName + L" / " + m_lastRunningSubNodeName;
+}
+
+bool CPage1::ChooseFixedProxy(LaunchProxyTarget& target)
+{
+	std::vector<CString> profiles;
+	if (!m_profileStore.ListNames(profiles) || profiles.empty()) return false;
+	CfgProxyItem current{};
+	if (!AppProxyBinding::LoadProfile(target, current))
+		current.strName = IsProxyRunning() ? m_lastRunningProfileName : GetSelectedProfileName();
+	const CString currentNode = target.node;
+	const UINT profileId = 100, nodeId = 101;
+	CExperienceDialog dialog(this, Localization::Get(L"app_proxy.fixed"), 410, 174);
+	HWND profileCombo = NULL, nodeCombo = NULL;
+	BOOL subscription = FALSE;
+	std::vector<CString> nodeNames;
+	const auto updateNodes = [&]() {
+		nodeNames.clear();
+		::SendMessageW(nodeCombo, CB_RESETCONTENT, 0, 0);
+		const int index = static_cast<int>(::SendMessageW(profileCombo, CB_GETCURSEL, 0, 0));
+		if (index < 0 || static_cast<size_t>(index) >= profiles.size()) return;
+		std::vector<Vmess::SubscriptionNode> nodes;
+		CString selected;
+		subscription = GetSubscriptionNodesForProfile(profiles[index], nodes, selected);
+		if (profiles[index] == current.strName && !currentNode.IsEmpty()) selected = currentNode;
+		std::map<std::string, size_t> counts;
+		for (const auto& node : nodes) ++counts[node.name];
+		int selectedIndex = -1;
+		for (const auto& node : nodes)
+		{
+			if (counts[node.name] != 1) continue;
+			const CString name = VmessUi::FromUtf8(node.name);
+			if (name.IsEmpty()) continue;
+			if (name == selected) selectedIndex = static_cast<int>(nodeNames.size());
+			nodeNames.push_back(name);
+			::SendMessageW(nodeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((LPCTSTR)name));
+		}
+		::SendMessageW(nodeCombo, CB_SETCURSEL, selectedIndex >= 0 ? selectedIndex : 0, 0);
+		dialog.Enable(nodeId, subscription && !nodeNames.empty());
+		dialog.Enable(IDOK, !subscription || !nodeNames.empty());
+	};
+	dialog.initialize = [&]() {
+		dialog.Add(L"STATIC", Localization::Get(L"app_proxy.profile"), 0, 0, 14, 12, 378, 19);
+		profileCombo = dialog.Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, profileId, 14, 34, 382, 176);
+		dialog.Add(L"STATIC", Localization::Get(L"app_proxy.node"), 0, 0, 14, 70, 378, 19);
+		nodeCombo = dialog.Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, nodeId, 14, 92, 382, 176);
+		dialog.Button(Localization::Get(L"app_proxy.apply"), IDOK, 216, 132, 84);
+		dialog.Button(Localization::Get(L"app_proxy.cancel"), IDCANCEL, 312, 132, 84);
+		int selected = 0;
+		for (size_t i = 0; i < profiles.size(); ++i)
+		{
+			::SendMessageW(profileCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((LPCTSTR)profiles[i]));
+			if (profiles[i].CompareNoCase(current.strName) == 0) selected = static_cast<int>(i);
+		}
+		::SendMessageW(profileCombo, CB_SETCURSEL, selected, 0);
+		updateNodes();
+	};
+	CString chosenProfile, chosenNode;
+	dialog.command = [&](UINT id, UINT notification) {
+		if (id == profileId && notification == CBN_SELCHANGE) updateNodes();
+		if (id != IDOK || !dialog.GetDlgItem(IDOK)->IsWindowEnabled()) return false;
+		const auto index = static_cast<size_t>(::SendMessageW(profileCombo, CB_GETCURSEL, 0, 0));
+		const auto nodeIndex = static_cast<size_t>(::SendMessageW(nodeCombo, CB_GETCURSEL, 0, 0));
+		if (index >= profiles.size() || (subscription && nodeIndex >= nodeNames.size())) return true;
+		chosenProfile = profiles[index];
+		chosenNode = subscription ? nodeNames[nodeIndex] : CString();
+		dialog.EndDialog(IDOK);
+		return true;
+	};
+	if (dialog.DoModal() != IDOK) return false;
+	if (AppProxyBinding::MakeTarget(chosenProfile, chosenNode, target)) return true;
+	MessageBox(Localization::Get(L"app_proxy.invalid_target"), Localization::Get(L"app_proxy.fixed"),
+		MB_OK | MB_ICONWARNING);
+	return false;
+}
+
 void CPage1::GetSavedProfileNames(std::vector<CString>& names)
 {
-	names.clear();
-	const int count = m_cfgls.GetCount();
-	for (int index = 0; index < count; ++index)
-	{
-		CString name;
-		m_cfgls.GetLBText(index, name);
-		if (!name.IsEmpty())
-			names.push_back(name);
-	}
+	m_profileStore.ListNames(names);
 }
 
 CString CPage1::GetCustomGroupName() const
@@ -1453,7 +1766,6 @@ BOOL CPage1::ClassifyProfile(
 	}
 	if (item.bChain)
 	{
-		outIsCustom = true;
 		outTypeTag = Localization::Get(L"profile.tag_chain");
 		return TRUE;
 	}
@@ -1627,11 +1939,10 @@ void CPage1::GetCustomProfileProbeSpec(
 void CPage1::GetCustomProfiles(std::vector<CustomProfileEntry>& outEntries) const
 {
 	outEntries.clear();
-	const int count = m_cfgls.GetCount();
-	for (int i = 0; i < count; ++i)
+	std::vector<CString> names;
+	m_profileStore.ListNames(names);
+	for (const auto& name : names)
 	{
-		CString name;
-		m_cfgls.GetLBText(i, name);
 		if (name.IsEmpty())
 			continue;
 		bool isDirect = false, isSub = false, isCustom = false;
@@ -1646,13 +1957,77 @@ void CPage1::GetCustomProfiles(std::vector<CustomProfileEntry>& outEntries) cons
 	}
 }
 
+void CPage1::GetChainGroups(std::vector<ChainProfileGroup>& groups) const
+{
+	m_profileStore.ListChainGroups(groups);
+	for (auto& group : groups)
+		if (group.name.IsEmpty())
+			group.name = Localization::Get(L"profile.chain_default_group");
+}
+
+bool CPage1::GetProfileChainGroup(LPCTSTR profile, CString& group) const
+{
+	CfgProxyItem item{};
+	item.strName = profile;
+	if (item.strName.IsEmpty()) return false;
+	const CString type = g_ini.GetString(ProfileIniSection::FromName(item.strName), L"Type");
+	if ((type.CompareNoCase(L"CHAIN") && type.CompareNoCase(L"MIHOMO_CHAIN")) ||
+		!m_profileStore.Load(item) || !item.bChain)
+		return false;
+	group = item.chainGroup;
+	return true;
+}
+
+void CPage1::GetChainGroupMembers(const CString& group, std::vector<CString>& profiles) const
+{
+	profiles.clear();
+	std::vector<CString> names;
+	m_profileStore.ListNames(names);
+	for (const auto& name : names)
+	{
+		CString id;
+		if (GetProfileChainGroup(name, id) && id == group)
+			profiles.push_back(name);
+	}
+}
+
+CString CPage1::DescribeSavedChain(const CString& profile) const
+{
+	CfgProxyItem item{};
+	item.strName = profile;
+	if (!m_profileStore.Load(item) || !item.bChain) return {};
+	CString text;
+	for (size_t i = 0; i < item.chainHops.size(); ++i)
+	{
+		if (i) text += L"\r\n";
+		text += Localization::Get(i == 0 ? L"chain.hop_entry" : i + 1 == item.chainHops.size() ? L"chain.hop_exit" : L"chain.hop_relay");
+		text += L"  " + item.chainHops[i];
+		if (i < item.chainNodes.size() && !item.chainNodes[i].IsEmpty()) text += L" · " + item.chainNodes[i];
+	}
+	return text;
+}
+
+BOOL CPage1::TryRememberedChain(const ChainProfileGroup& group)
+{
+	CfgProxyItem item{};
+	item.strName = group.last;
+	ResolvedProxyChain route;
+	CString error, name;
+	if (item.strName.IsEmpty() || !m_profileStore.Load(item) || !item.bChain || item.chainGroup != group.id ||
+		!m_profileStore.ResolveProfileChain(item, route, error, name))
+		return FALSE;
+	return SwitchToSavedProfile(group.last, TRUE, FALSE);
+}
+
 namespace
 {
 class CRenameCustomGroupDialog : public CDialog
 {
 public:
-	CRenameCustomGroupDialog(const CString& initialName, CWnd* parent)
-		: m_name(initialName)
+	CRenameCustomGroupDialog(const CString& initialName, CWnd* parent,
+		LPCTSTR title = L"profile.rename_custom_group_title",
+		LPCTSTR prompt = L"profile.rename_custom_group_prompt")
+		: m_name(initialName), m_title(title), m_label(prompt)
 	{
 		struct TemplateData
 		{
@@ -1673,7 +2048,7 @@ protected:
 	BOOL OnInitDialog() override
 	{
 		CDialog::OnInitDialog();
-		SetWindowText(Localization::Get(L"profile.rename_custom_group_title"));
+		SetWindowText(Localization::Get(m_title));
 		UiTheme::CreateUiFont(m_font, m_hWnd, 9, FW_NORMAL);
 		m_bgBrush.CreateSolidBrush(UiTheme::PageBackground());
 
@@ -1690,7 +2065,7 @@ protected:
 		const int btnW = UiTheme::ScaleForWindow(m_hWnd, 80);
 		const int btnH = UiTheme::ScaleForWindow(m_hWnd, 28);
 
-		m_prompt.Create(Localization::Get(L"profile.rename_custom_group_prompt"),
+		m_prompt.Create(Localization::Get(m_label),
 			WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
 			CRect(pad, pad, rc.Width() - pad, pad + labelH), this, 0x2471);
 		m_prompt.SetFont(&m_font);
@@ -1740,6 +2115,7 @@ protected:
 	DECLARE_MESSAGE_MAP()
 
 private:
+	CString m_title, m_label;
 	CFont m_font;
 	CBrush m_bgBrush;
 	CStatic m_prompt;
@@ -1758,6 +2134,373 @@ void CPage1::OnRenameCustomGroup()
 	CRenameCustomGroupDialog dlg(GetCustomGroupName(), this);
 	if (dlg.DoModal() == IDOK)
 		SetCustomGroupName(dlg.m_name);
+}
+
+void CPage1::RefreshChainGroupCombo()
+{
+	GetChainGroups(m_chainGroups);
+	UpdateProfileTag();
+}
+
+void CPage1::OnScopeDropdown()
+{
+	std::vector<CString> names;
+	if (!m_profileStore.ListNames(names)) return;
+	GetChainGroups(m_chainGroups);
+	m_syncingScope = true;
+	m_configScope.ResetContent();
+	m_configScope.ClearEntries();
+	m_scopeProfiles.clear();
+	m_scopeGroups.clear();
+	for (const auto& name : names)
+	{
+		const CString kind = g_ini.GetString(ProfileIniSection::FromName(name), L"Type");
+		if (kind.CompareNoCase(L"CHAIN") == 0 || kind.CompareNoCase(L"MIHOMO_CHAIN") == 0) continue;
+		const int row = m_configScope.AddString(name);
+		if (row < 0) continue;
+		m_configScope.SetItemData(row, m_scopeProfiles.size());
+		m_scopeProfiles.push_back(name);
+		CfgProxyItem item{};
+		item.strName = name;
+		m_profileStore.Load(item);
+		CProfileCombo::Entry entry;
+		if (item.bSubscription)
+		{
+			entry.tag = Localization::Get(L"profile.tag_subscription");
+			entry.detail = VmessUi::FromUtf8(item.subscription.selectedNode);
+			entry.accent = TRUE;
+		}
+		else if (item.pi.GetProxyType() == PROXYTYPE_NOPROXY && !item.bVmess)
+			entry.tag = Localization::Get(L"profile.tag_direct");
+		else
+		{
+			entry.tag = item.bVmess ? CString(L"VMESS") : CString(item.pi.strProxyType);
+			entry.detail.Format(L"%s:%d", (LPCTSTR)CString(item.pi.strProxyHost), item.pi.nProxyPort);
+			entry.accent = item.bVmess;
+		}
+		m_configScope.SetEntry(name, entry);
+	}
+	for (const auto& group : m_chainGroups)
+	{
+		CString display = group.name;
+		for (int n = 2; m_configScope.FindStringExact(-1, display) != CB_ERR; ++n)
+			display.Format(L"%s (%d)", (LPCTSTR)group.name, n);
+		const int row = m_configScope.AddString(display);
+		if (row < 0) continue;
+		m_configScope.SetItemData(row, m_scopeProfiles.size() + m_scopeGroups.size());
+		m_scopeGroups.push_back(group.id);
+		CProfileCombo::Entry entry;
+		entry.tag = Localization::Get(L"experience.chain_group");
+		entry.accent = TRUE;
+		m_configScope.SetEntry(display, entry);
+	}
+	m_syncingScope = false;
+	UpdateProfileTag();
+}
+
+void CPage1::OnScopeNameEdited()
+{
+	if (m_loadingProfile || m_syncingScope || m_chainMode || m_bIsTesting) return;
+	CString name;
+	m_configScope.GetWindowText(name);
+	m_loadingProfile = TRUE;
+	m_cfgls.SetCurSel(-1);
+	m_cfgls.SetWindowText(name);
+	m_loadingProfile = FALSE;
+	OnCbnEditchangeComboCfgs();
+}
+
+void CPage1::OnScopeSelected()
+{
+	const int row = m_configScope.GetCurSel();
+	if (m_loadingProfile || m_bIsTesting || row == CB_ERR) return;
+	const DWORD_PTR index = m_configScope.GetItemData(row);
+	if (index < m_scopeProfiles.size())
+	{
+		const CString profile = m_scopeProfiles[index];
+		SelectProfileFromDisk(profile);
+	}
+	else if (index - m_scopeProfiles.size() < m_scopeGroups.size())
+	{
+		const CString group = m_scopeGroups[index - m_scopeProfiles.size()];
+		if (!m_chainMode || m_chainGroup != group) SelectChainGroup(group);
+	}
+	UpdateProfileTag();
+}
+
+void CPage1::SelectChainGroup(const CString& id)
+{
+	const CString groupId = id;
+	if (!ConfirmDiscardUnsavedChanges())
+	{
+		UpdateProfileTag();
+		return;
+	}
+	GetChainGroups(m_chainGroups);
+	const auto group = std::find_if(m_chainGroups.begin(), m_chainGroups.end(),
+		[&](const ChainProfileGroup& item) { return item.id == groupId; });
+	if (group == m_chainGroups.end()) return;
+	std::vector<CString> profiles;
+	GetChainGroupMembers(groupId, profiles);
+	const auto remembered = std::find(profiles.begin(), profiles.end(), group->last);
+	if (remembered != profiles.end()) LoadProfileByName(*remembered);
+	else if (!profiles.empty()) LoadProfileByName(profiles.front());
+	else
+	{
+		UILoadCfg(NULL);
+		m_chainGroup = groupId;
+		m_emptyChainGroup = true;
+		m_loadingProfile = TRUE;
+		m_cfgls.SetCurSel(-1);
+		m_cfgls.SetWindowText(Localization::Get(L"profile.chain_empty_group"));
+		m_loadingProfile = FALSE;
+		m_draftProfileName.Empty();
+		SetChainMode(TRUE);
+		SetProfileDirty(FALSE);
+		SetRuntimeDirty(FALSE);
+	}
+	RefreshChainGroupCombo();
+}
+
+void CPage1::OnChainGroupOperation(bool create, LPCTSTR groupId, CWnd* owner, CString* savedId)
+{
+	std::vector<ChainProfileGroup> groups;
+	GetChainGroups(groups);
+	ChainProfileGroup group;
+	for (const auto& entry : groups)
+		if (!create && entry.id == (groupId ? CString(groupId) : m_chainGroup)) group = entry;
+	CRenameCustomGroupDialog dialog(group.name, owner ? owner : this,
+		create ? L"profile.chain_new_group" : L"profile.chain_rename_group", L"profile.chain_group_prompt");
+	if (dialog.DoModal() != IDOK || dialog.m_name.IsEmpty()) return;
+	if (create)
+	{
+		std::string id;
+		if (!Vmess::GenerateRandomHex(16, id)) return;
+		group.id = VmessUi::FromUtf8(id);
+	}
+	group.name = dialog.m_name;
+	for (const auto& entry : groups)
+		if (entry.id != group.id && entry.name.CompareNoCase(group.name) == 0)
+		{
+			ShowProfileNotice(Localization::Get(L"profile.chain_group_save_failed"), nullptr, CStatusLabel::TONE_DANGER);
+			return;
+		}
+	if (!m_profileStore.SaveChainGroup(group))
+	{
+		ShowProfileNotice(Localization::Get(L"profile.chain_group_save_failed"), nullptr, CStatusLabel::TONE_DANGER);
+		return;
+	}
+	if (savedId) *savedId = group.id;
+	RefreshChainGroupCombo();
+	if (!create && m_lastRunningIsChain && IsProxyRunning() && m_runningChainProfile.chainGroup == group.id)
+	{
+		m_runningChainGroupName = group.name;
+		if (CWnd* window = AfxGetMainWnd()) window->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
+	}
+	if (g_MainTab) g_MainTab->GetPage3()->RefreshQuickProfileCombo();
+}
+
+void CPage1::OnRenameProfile()
+{
+	const CString oldName = m_loadedProfileName;
+	if (oldName.IsEmpty() || m_bIsTesting || m_subRefreshQuery.HasPendingResult()) return;
+	CRenameCustomGroupDialog dialog(oldName, this, L"profile.rename", L"profile.rename_prompt");
+	if (dialog.DoModal() != IDOK || dialog.m_name.IsEmpty() || dialog.m_name == oldName ||
+		!ConfirmDiscardUnsavedChanges()) return;
+
+	const CString& newName = dialog.m_name;
+	if (!m_profileStore.Rename(oldName, newName))
+	{
+		const CString reason = ConfigStorage::ErrorText(GetLastError());
+		ShowProfileNotice(Localization::Get(L"profile.rename_failed"), reason, CStatusLabel::TONE_DANGER);
+		return;
+	}
+	const auto rename = [&](CString& name) {
+		if (name.CompareNoCase(oldName) != 0) return false;
+		name = newName;
+		return true;
+	};
+	if (m_vmessCore)
+	{
+		const std::string active = m_vmessCore->GetSnapshot().activeProfileName;
+		m_vmessCore->RenameProfile(VmessUi::FromUtf8(active).CompareNoCase(oldName) == 0 ?
+			active : VmessUi::ToUtf8(oldName), VmessUi::ToUtf8(newName));
+	}
+	const bool runningRenamed = rename(m_lastRunningProfileName);
+	rename(m_lastRunningSubName);
+	rename(m_runningChainProfile.strName);
+	for (size_t i = 0; i < m_runningChainProfile.chainHops.size(); ++i)
+	{
+		if (rename(m_runningChainProfile.chainHops[i]) && i < m_runningChainNodes.size())
+		{
+			auto& node = m_runningChainNodes[i];
+			rename(node.source.IsEmpty() ? node.name : node.source);
+		}
+	}
+	const BOOL runtimeWasDirty = m_runtimeDirty;
+	m_loadedProfileName = newName;
+	m_draftProfileName = newName;
+	RefreshProfileNames();
+	LoadProfileByName(newName);
+	if (g_MainTab)
+	{
+		if (runningRenamed && IsProxyRunning())
+		{
+			SetRuntimeDirty(runtimeWasDirty);
+			g_MainTab->SetRunningProfile(newName, TRUE);
+			g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+		}
+		auto* apps = g_MainTab->GetPage3();
+		apps->RenameChainMeasurement(oldName, newName);
+		apps->InvalidateLatencyCache();
+		apps->RefreshQuickProfileCombo();
+	}
+	if (CWnd* window = AfxGetMainWnd()) window->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
+}
+
+void CPage1::OnCopyChain()
+{
+	const CString base = GetCurrentProfileName();
+	if (base.IsEmpty() || !m_chainMode) return;
+	std::vector<CString> names;
+	if (!m_profileStore.ListNames(names)) return;
+	const CString copyBase = base + Localization::Get(L"profile.chain_copy_suffix");
+	CString name = copyBase;
+	for (int i = 2; std::any_of(names.begin(), names.end(), [&](const CString& saved) {
+		return saved.CompareNoCase(name) == 0;
+	}); ++i)
+		name.Format(L"%s %d", (LPCTSTR)copyBase, i);
+	CfgProxyItem copy{};
+	copy.strName = name;
+	UIGetCfg(&copy);
+	if (!m_profileStore.Save(copy, true))
+	{
+		const CString reason = ConfigStorage::ErrorText(GetLastError());
+		ShowProfileNotice(Localization::Get(L"profile.save_failed_title"), reason, CStatusLabel::TONE_DANGER);
+		return;
+	}
+	if (!RefreshProfileNames() || !LoadProfileByName(name)) return;
+	if (g_MainTab) g_MainTab->GetPage3()->RefreshQuickProfileCombo();
+}
+
+void CPage1::OnMoveChain()
+{
+	OnManageChainGroups();
+}
+
+bool CPage1::MoveSavedChain(const CString& profile, const CString& groupId)
+{
+	if (!m_profileStore.MoveChainToGroup(profile, groupId))
+	{
+		MessageBox(Localization::Get(L"experience.move_failed"), Localization::Get(L"experience.manage"), MB_OK | MB_ICONWARNING);
+		return false;
+	}
+	if (m_loadedProfileName.CompareNoCase(profile) == 0) m_chainGroup = groupId;
+	if (m_lastRunningIsChain && m_lastRunningProfileName.CompareNoCase(profile) == 0 && IsProxyRunning())
+	{
+		m_runningChainProfile.chainGroup = groupId;
+		std::vector<ChainProfileGroup> groups;
+		GetChainGroups(groups);
+		for (const auto& group : groups)
+			if (group.id == groupId) m_runningChainGroupName = group.name;
+		m_profileStore.RememberChain(profile);
+		if (CWnd* window = AfxGetMainWnd()) window->PostMessage(WM_PROXY_STATUS_CHANGED);
+	}
+	RefreshChainGroupCombo();
+	if (g_MainTab)
+	{
+		auto* apps = g_MainTab->GetPage3();
+		apps->InvalidateLatencyCache();
+		apps->RefreshQuickProfileCombo();
+	}
+	return true;
+}
+
+void CPage1::OnManageChainGroups()
+{
+	if (m_bIsTesting) return;
+	std::vector<ChainProfileGroup> groups;
+	std::vector<CString> profiles;
+	CString selectedGroup = m_chainGroup;
+	std::vector<CString> destinations;
+	CExperienceDialog dialog(this, Localization::Get(L"experience.manage"), 525, 364);
+	auto select = [&](UINT id) { return (int)dialog.SendDlgItemMessage(id, CB_GETCURSEL); };
+	auto add = [&](UINT id, const CString& name) {
+		dialog.SendDlgItemMessage(id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((LPCTSTR)name));
+	};
+	auto buttons = [&] {
+		dialog.Enable(0x3006, select(0x3004) >= 0 && select(0x3005) >= 0);
+	};
+	auto redraw = [&] {
+		GetChainGroups(groups);
+		dialog.SendDlgItemMessage(0x3001, CB_RESETCONTENT);
+		dialog.SendDlgItemMessage(0x3004, CB_RESETCONTENT);
+		dialog.SendDlgItemMessage(0x3005, CB_RESETCONTENT);
+		destinations.clear();
+		int current = 0;
+		for (size_t i = 0; i < groups.size(); ++i)
+		{
+			add(0x3001, groups[i].name);
+			if (groups[i].id == selectedGroup) current = (int)i;
+			else { destinations.push_back(groups[i].id); add(0x3005, groups[i].name); }
+		}
+		dialog.SendDlgItemMessage(0x3001, CB_SETCURSEL, current);
+		GetChainGroupMembers(selectedGroup, profiles);
+		CString list;
+		for (const auto& profile : profiles)
+		{
+			add(0x3004, profile);
+			if (!list.IsEmpty()) list += L"\r\n";
+			list += profile;
+			if (IsProxyRunning() && m_lastRunningProfileName.CompareNoCase(profile) == 0)
+				list += L"  ·  " + Localization::Get(L"experience.in_use");
+		}
+		dialog.SetDlgItemText(0x3007, list.IsEmpty() ? Localization::Get(L"profile.chain_empty_group") : list);
+		if (!profiles.empty()) dialog.SendDlgItemMessage(0x3004, CB_SETCURSEL, 0);
+		buttons();
+	};
+	dialog.initialize = [&] {
+		const DWORD combo = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST;
+		dialog.Add(L"STATIC", Localization::Get(L"experience.group"), SS_NOPREFIX, 0, 14, 12, 245, 19);
+		dialog.Add(L"COMBOBOX", L"", combo, 0x3001, 14, 35, 245, 215);
+		dialog.Button(Localization::Get(L"experience.new_group"), 0x3002, 270, 34, 119);
+		dialog.Button(Localization::Get(L"experience.rename"), 0x3003, 398, 34, 112);
+		dialog.Add(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY, 0x3007, 14, 76, 496, 152);
+		dialog.Add(L"STATIC", Localization::Get(L"experience.chain"), SS_NOPREFIX, 0, 14, 241, 202, 19);
+		dialog.Add(L"STATIC", Localization::Get(L"experience.target_group"), SS_NOPREFIX, 0, 224, 241, 183, 19);
+		dialog.Add(L"COMBOBOX", L"", combo, 0x3004, 14, 262, 202, 160);
+		dialog.Add(L"COMBOBOX", L"", combo, 0x3005, 224, 262, 183, 160);
+		dialog.Button(Localization::Get(L"experience.move"), 0x3006, 416, 261, 94);
+		dialog.Button(Localization::Get(L"experience.close"), IDCANCEL, 416, 321, 94);
+		redraw();
+	};
+	dialog.command = [&](UINT id, UINT notification) {
+		if (id == 0x3001 && notification == CBN_SELCHANGE)
+		{
+			const int current = select(id);
+			if (current >= 0 && current < (int)groups.size()) { selectedGroup = groups[current].id; redraw(); }
+		}
+		else if ((id == 0x3004 || id == 0x3005) && notification == CBN_SELCHANGE) buttons();
+		else if (id == 0x3002 || id == 0x3003)
+		{
+			OnChainGroupOperation(id == 0x3002, selectedGroup, &dialog, &selectedGroup);
+			redraw();
+		}
+		else if (id == 0x3006)
+		{
+			const int chain = select(0x3004), target = select(0x3005);
+			if (chain >= 0 && chain < (int)profiles.size() && target >= 0 && target < (int)destinations.size())
+			{
+				const CString profile = profiles[chain];
+				const CString destination = destinations[target];
+				if (MoveSavedChain(profile, destination)) selectedGroup = destination;
+				redraw();
+			}
+		}
+		else return false;
+		return true;
+	};
+	dialog.DoModal();
 }
 
 void CPage1::SetProfileDirty(BOOL dirty)
@@ -1848,8 +2591,14 @@ void CPage1::UpdateTransportEnable()
 	const BOOL sub = !m_chainMode && proxyType.CompareNoCase(_T("SUBSCRIPTION")) == 0;
 	// A chain's own (hidden) server fields do not describe the route.
 	const BOOL direct = !m_chainMode && proxyType.CompareNoCase(_T("NOPROXY")) == 0;
-	const CString group = Localization::Get(m_chainMode ? L"page1.chain_group" :
-		direct ? L"page1.direct_group" : L"page1.proxy_group");
+	const bool server = typeIndex != CB_ERR && (ssh || selectedProxyType == PROXYTYPE_SOCKS5 ||
+		selectedProxyType == PROXYTYPE_HTTP10 || selectedProxyType == PROXYTYPE_HTTP11);
+	const CString group = m_chainMode ? Localization::Get(L"page1.chain_group") :
+		direct ? Localization::Get(L"page1.direct_group") :
+		sub ? Localization::Get(L"page1.subscription_group") :
+		vmess ? Localization::Get(L"page1.vmess_group") :
+		server ? Localization::Format(L"page1.protocol_group", (LPCTSTR)proxyType) :
+		Localization::Get(L"page1.proxy_group");
 	const CString hint = m_chainMode ? Localization::Get(L"page1.chain_hint") :
 		typeIndex == CB_ERR ? Localization::Get(L"profile.unsupported_type") :
 		direct ? Localization::Get(L"page1.direct_hint") :
@@ -1872,6 +2621,12 @@ void CPage1::UpdateTransportEnable()
 		? _T("page1.direct_udp") : _T("page1.proxy_udp")));
 	m_btnBlockUDP.SetWindowText(Localization::Get(direct
 		? _T("page1.direct_block_udp") : _T("page1.block_udp")));
+	m_btnBlockUDP.EnableWindow(!m_chainMode);
+	if (m_chainMode)
+	{
+		m_btnHookUDP.SetCheck(BST_UNCHECKED);
+		m_btnBlockUDP.SetCheck(BST_CHECKED);
+	}
 	const BOOL supportsSecureTransport =
 		ProxyTransportPolicy::SupportsGoncTlsPsk(selectedProxyType);
 	// Preserve an encrypted profile on unsupported hosts; never silently downgrade it.
@@ -2048,7 +2803,12 @@ BOOL CPage1::SaveCurrentProfile(LPCTSTR profileName, bool refreshSubscription)
 			}
 		}
 	}
-	// A chain may be saved before it is complete; it is checked when enabled.
+	if (m_chainMode && m_chainHops.size() < 2)
+	{
+		MessageBox(Localization::Get(L"profile.chain_too_short"),
+			Localization::Get(L"profile.save_failed_title"), MB_ICONINFORMATION);
+		return FALSE;
+	}
 	if (!m_chainMode && !GetSettings(&item.pi))
 	{
 		MessageBox(SettingsValidationMessage(),
@@ -2084,6 +2844,8 @@ BOOL CPage1::SaveCurrentProfile(LPCTSTR profileName, bool refreshSubscription)
 	m_draftProfileName = item.strName;
 	SetProfileDirty(FALSE);
 	EndFirstRunGuide();
+	if (g_MainTab)
+		g_MainTab->GetPage3()->InvalidateLatencyCache();
 
 	if (refreshSubscription && item.bSubscription && !item.subscription.url.empty())
 	{
@@ -2138,6 +2900,8 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 	if (m_tunDecision) return FALSE;
 	if (m_proxyController.IsRunning())
 		return TRUE;
+	if (!CanApplyChainToHookedApps(showErrors))
+		return FALSE;
 
 	// A newly created draft needs a saved identity before it can run.
 	if (m_cfgls.FindStringExact(-1, GetCurrentProfileName()) == CB_ERR)
@@ -2158,8 +2922,9 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 
 	ProxyInfo proxyInfo;
 	ProxyChain chain;
+	ResolvedProxyChain chainDetails;
 	ProxySettingsInfo runtimeSettings;
-	if (!GetRoute(&proxyInfo, &chain))
+	if (!GetRoute(&proxyInfo, &chain, &chainDetails))
 	{
 		if (showErrors)
 			MessageBox(SettingsValidationMessage(),
@@ -2171,11 +2936,13 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 
 	const BOOL isVmess = IsVmessSelected();
 	const BOOL isSub = IsSubscriptionSelected();
-	const bool monitorTun = isVmess || isSub || proxyInfo.GetProxyType() != PROXYTYPE_NOPROXY;
+	const bool monitorTun = m_chainMode || isVmess || isSub || proxyInfo.GetProxyType() != PROXYTYPE_NOPROXY;
 	TunConflict::ActiveAdapter tunAdapter;
 	if (!ConfirmTunStart(monitorTun, tunAdapter)) return FALSE;
 	Vmess::VmessNode vmessNode;
 	Vmess::SubscriptionNode subNodeInfo;
+	if (!PrepareChainCore(GetCurrentProfileName(), chainDetails, &proxyInfo, showErrors, FALSE))
+		return FALSE;
 	if (isVmess)
 	{
 		if (!ReadAndValidateVmessFromUi(vmessNode))
@@ -2223,9 +2990,9 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 
 	if (!GetProxySettingsFromUi(&runtimeSettings))
 		return FALSE;
-	// UDP never goes through a chain: it stays unhooked (direct or blocked).
-	if (!ProxyTransportPolicy::SupportsUdpProxy(proxyInfo.GetProxyType()) || !chain.empty())
+	if (!ProxyTransportPolicy::SupportsUdpProxy(proxyInfo.GetProxyType()) || m_chainMode)
 		runtimeSettings.bHookUDP = FALSE;
+	if (m_chainMode) runtimeSettings.bBlockUDP = TRUE;
 	ProxyTimezonePayload timezonePayload;
 	if (!BuildTimezonePayload(timezonePayload))
 	{
@@ -2241,6 +3008,8 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 		ResetAutoLanguageRouteLocked();
 		m_ProxyInfo = proxyInfo;
 		m_runtimeChain = chain;
+		m_runtimeIsChain = m_chainMode != FALSE;
+		m_runtimeChainUnavailable = false;
 		m_runtimeSettings = runtimeSettings;
 		m_runtimeTimezone = timezonePayload;
 		m_runtimeTimezoneMode = m_timezoneMode;
@@ -2261,9 +3030,11 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 		SnapshotRunningConnectionDetails(
 			isVmess != FALSE, isVmess ? &vmessNode : NULL,
 			isSub != FALSE, runningProfileName, isSub ? &subNodeInfo : NULL,
-			proxyInfo, chain, runtimeSettings);
+			proxyInfo, chain, runtimeSettings, m_chainMode ? &chainDetails : nullptr);
+		if (m_chainMode && !theApp.IsFixedProxyHost()) m_profileStore.RememberChain(runningProfileName);
 		ClearProxyRuntimeFailure();
 		pParent->SetRunningProfile(runningProfileName, TRUE);
+		RememberUnifiedProxy();
 		UpdateTunWatch(monitorTun, tunAdapter);
 		pPage3->OnTimezoneRouteChanged();
 		pPage4->UpdateMonitorStatus();
@@ -2296,6 +3067,7 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 
 CString CPage1::GetCurrentProfileName()
 {
+	if (m_emptyChainGroup) return CString();
 	CString profileName;
 	const int selectedProfile = m_cfgls.GetCurSel();
 	if (selectedProfile != CB_ERR)
@@ -2447,11 +3219,20 @@ BOOL CPage1::SetRuntimeLanguage(DWORD language, DWORD expires, ULONGLONG routeRe
 BOOL CPage1::GetRuntimeTimezoneRoute(ProxyInfo& proxy, ProxyChain& chain, ULONGLONG& revision) const
 {
 	CSingleLock runtimeLock(const_cast<CCriticalSection*>(&m_runtimeLock), TRUE);
-	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning() || m_runtimeRouteChanging)
+	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning() || m_runtimeRouteChanging || m_runtimeChainUnavailable)
 		return FALSE;
 	proxy = m_ProxyInfo;
 	chain = m_runtimeChain;
 	revision = m_runtimeRouteRevision;
+	return TRUE;
+}
+
+BOOL CPage1::GetRunningChainExit(CString& chainName, CString& exitNode) const
+{
+	if (!m_lastRunningIsChain || !m_proxyController.IsRunning()) return FALSE;
+	chainName = m_runningChainGroupName + L" / " + m_lastRunningProfileName;
+	if (!m_runningChainNodes.empty())
+		exitNode = m_runningChainNodes.back().name + L" · " + m_runningChainNodes.back().protocol;
 	return TRUE;
 }
 
@@ -2514,15 +3295,61 @@ CString CPage1::GetSelectedRecentProfileId()
 	return name.IsEmpty() ? CString() : g_ini.GetString(ProfileIniSection::FromName(name), L"RecentAppsId");
 }
 
+namespace
+{
+class ChainSwitchGuard
+{
+public:
+	ChainSwitchGuard(CCriticalSection& lock, bool& switching, bool enabled)
+		: m_lock(lock), m_switching(switching), m_enabled(enabled)
+	{
+		if (m_enabled)
+		{
+			CSingleLock guard(&m_lock, TRUE);
+			m_switching = true;
+		}
+	}
+	~ChainSwitchGuard() { Complete(); }
+	void Complete()
+	{
+		if (!m_enabled) return;
+		CSingleLock guard(&m_lock, TRUE);
+		m_switching = false;
+		m_enabled = false;
+	}
+private:
+	CCriticalSection& m_lock;
+	bool& m_switching;
+	bool m_enabled;
+};
+}
+
+bool CPage1::CanApplyChainToHookedApps(BOOL showErrors)
+{
+	if (!m_chainMode || m_lastRunningIsChain) return true;
+	IGlobalProxy* proxy = GetGlobalProxyInstance();
+	auto* registry = proxy ? proxy->GetProcessRegistry() : nullptr;
+	if (registry) registry->PruneExited();
+	const bool safe = registry && registry->SnapshotHooked(nullptr, 0) == 0;
+	if (proxy) ReleaseGlobalProxyInstance();
+	if (!safe && showErrors)
+		MessageBox(Localization::Get(L"profile.chain_restart_apps"),
+			Localization::Get(L"apply.failed_title"), MB_ICONWARNING);
+	return safe;
+}
+
 BOOL CPage1::ApplyRuntimeSettings()
 {
+	if (theApp.IsFixedProxyHost()) return FALSE;
 	if (m_tunDecision || !m_proxyController.IsRunning())
 		return FALSE;
 
 	ProxyInfo proxyInfo;
 	ProxyChain chain;
+	ResolvedProxyChain chainDetails;
 	ProxySettingsInfo runtimeSettings;
-	if (!GetRoute(&proxyInfo, &chain))
+	if (!CanApplyChainToHookedApps(TRUE)) return FALSE;
+	if (!GetRoute(&proxyInfo, &chain, &chainDetails))
 	{
 		MessageBox(SettingsValidationMessage(),
 			Localization::Get(_T("apply.failed_title")), MB_ICONERROR);
@@ -2533,11 +3360,23 @@ BOOL CPage1::ApplyRuntimeSettings()
 
 	const BOOL isVmess = IsVmessSelected();
 	const BOOL isSub = IsSubscriptionSelected();
-	const bool monitorTun = isVmess || isSub || proxyInfo.GetProxyType() != PROXYTYPE_NOPROXY;
+	const bool monitorTun = m_chainMode || isVmess || isSub || proxyInfo.GetProxyType() != PROXYTYPE_NOPROXY;
 	TunConflict::ActiveAdapter tunAdapter = m_tunAcknowledged;
 	if (!m_tunWatching && !ConfirmTunStart(monitorTun, tunAdapter)) return FALSE;
 	Vmess::VmessNode vmessNode;
 	Vmess::SubscriptionNode subNodeInfo;
+	if (!GetProxySettingsFromUi(&runtimeSettings))
+		return FALSE;
+	ProxyTimezonePayload timezonePayload;
+	if (!BuildTimezonePayload(timezonePayload))
+	{
+		MessageBox(Localization::Get(L"page1.timezone_invalid"),
+			Localization::Get(L"apply.failed_title"), MB_ICONERROR);
+		return FALSE;
+	}
+	ChainSwitchGuard switchGuard(m_runtimeLock, m_switchingChainTransport, m_chainMode || m_lastRunningIsChain);
+	if (!PrepareChainCore(GetCurrentProfileName(), chainDetails, &proxyInfo, TRUE, TRUE))
+		return FALSE;
 	if (isVmess)
 	{
 		if (!ReadAndValidateVmessFromUi(vmessNode))
@@ -2574,17 +3413,9 @@ BOOL CPage1::ApplyRuntimeSettings()
 		}
 	}
 
-	if (!GetProxySettingsFromUi(&runtimeSettings))
-		return FALSE;
-	if (!ProxyTransportPolicy::SupportsUdpProxy(proxyInfo.GetProxyType()) || !chain.empty())
+	if (!ProxyTransportPolicy::SupportsUdpProxy(proxyInfo.GetProxyType()) || m_chainMode)
 		runtimeSettings.bHookUDP = FALSE;
-	ProxyTimezonePayload timezonePayload;
-	if (!BuildTimezonePayload(timezonePayload))
-	{
-		MessageBox(Localization::Get(L"page1.timezone_invalid"),
-			Localization::Get(L"apply.failed_title"), MB_ICONERROR);
-		return FALSE;
-	}
+	if (m_chainMode) runtimeSettings.bBlockUDP = TRUE;
 
 	PublishProfileSnapshots();
 	{
@@ -2592,6 +3423,8 @@ BOOL CPage1::ApplyRuntimeSettings()
 		ResetAutoLanguageRouteLocked();
 		m_ProxyInfo = proxyInfo;
 		m_runtimeChain = chain;
+		m_runtimeIsChain = m_chainMode != FALSE;
+		m_runtimeChainUnavailable = false;
 		m_runtimeSettings = runtimeSettings;
 		m_runtimeTimezone = timezonePayload;
 		m_runtimeTimezoneMode = m_timezoneMode;
@@ -2603,6 +3436,7 @@ BOOL CPage1::ApplyRuntimeSettings()
 		m_runtimeSettingsValid = TRUE;
 	}
 	// Switching to another proxy type does NOT stop the running mihomo core (design 4.2 R24).
+	switchGuard.Complete();
 	m_runningVmess = isVmess;
 	m_runningSubscription = isSub;
 	const CString runningName = GetCurrentProfileName();
@@ -2610,11 +3444,13 @@ BOOL CPage1::ApplyRuntimeSettings()
 	SnapshotRunningConnectionDetails(
 		isVmess != FALSE, isVmess ? &vmessNode : NULL,
 		isSub != FALSE, runningName, isSub ? &subNodeInfo : NULL,
-		proxyInfo, chain, runtimeSettings);
+		proxyInfo, chain, runtimeSettings, m_chainMode ? &chainDetails : nullptr);
+	if (m_chainMode) m_profileStore.RememberChain(runningName);
 	ClearProxyRuntimeFailure();
 
 	if (g_MainTab)
 		g_MainTab->SetRunningProfile(GetCurrentProfileName(), TRUE);
+	RememberUnifiedProxy();
 	++m_tunRecoveryGeneration;
 	UpdateTunWatch(monitorTun, tunAdapter);
 	if (g_MainTab && g_MainTab->GetPage3())
@@ -2628,13 +3464,14 @@ BOOL CPage1::ApplyRuntimeSettings()
 
 BOOL CPage1::SwitchToSavedProfile(LPCTSTR profileName, BOOL hotSwitchIfRunning, BOOL startIfStopped)
 {
+	if (theApp.IsFixedProxyHost()) return FALSE;
 	if (!profileName || !profileName[0] || m_bIsTesting)
 		return FALSE;
 
 	const BOOL running = m_proxyController.IsRunning();
 	if (running && hotSwitchIfRunning &&
 		g_MainTab && g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0 &&
-		!m_runtimeDirty && !m_profileDirty)
+		!m_runtimeDirty && !m_profileDirty && GetRunningChainHealth() == ChainHealth::Ready)
 	{
 		return TRUE;
 	}
@@ -2666,11 +3503,65 @@ BOOL CPage1::SwitchToSavedProfile(LPCTSTR profileName, BOOL hotSwitchIfRunning, 
 	if (startIfStopped)
 		return StartProxyFromUi();
 
+	if (m_chainMode) m_profileStore.RememberChain(profileName);
 	if (g_MainTab)
 		g_MainTab->RefreshSidebarStatus();
 	if (CWnd* mainWnd = AfxGetMainWnd())
 		mainWnd->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
 	return TRUE;
+}
+
+CPage1::ChainHealth CPage1::GetRunningChainHealth(CString* reason) const
+{
+	if (reason) reason->Empty();
+	if (!m_lastRunningIsChain || !IsProxyRunning()) return ChainHealth::Ready;
+	{
+		CSingleLock lock(const_cast<CCriticalSection*>(&m_runtimeLock), TRUE);
+		if (m_runtimeChainUnavailable)
+		{
+			if (reason) *reason = m_runtimeChainFailure;
+			return ChainHealth::Unavailable;
+		}
+	}
+	if (!m_runningManagedChain) return ChainHealth::Ready;
+	const auto state = m_vmessCore ? m_vmessCore->GetSnapshot().state : Vmess::CoreState::Failed;
+	if (state == Vmess::CoreState::Ready) return ChainHealth::Ready;
+	if (state == Vmess::CoreState::Starting || state == Vmess::CoreState::Restarting)
+		return ChainHealth::Recovering;
+	if (reason) *reason = Localization::Get(L"profile.chain_core_unavailable");
+	return ChainHealth::Unavailable;
+}
+
+void CPage1::RetryRunningChain()
+{
+	if (GetRunningChainHealth() != ChainHealth::Unavailable) return;
+	const CString active = m_lastRunningProfileName;
+	SwitchToSavedProfile(active, TRUE);
+}
+
+void CPage1::ReplaceUnavailableChainHop()
+{
+	if (!g_MainTab || m_bIsTesting || GetRunningChainHealth() != ChainHealth::Unavailable) return;
+	const CString active = m_lastRunningProfileName;
+	if ((!m_chainMode || m_loadedProfileName.CompareNoCase(active) != 0) &&
+		!SwitchToSavedProfile(active, FALSE))
+		return;
+	g_MainTab->SelectPage(CMainTab::PAGE_PROXY);
+	if (m_chainHops.empty()) return;
+	int hop = static_cast<int>(m_chainHops.size()) - 1;
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		if (m_runtimeChainUnavailable)
+			for (size_t i = 0; i < m_chainHops.size(); ++i)
+				if (m_chainHops[i].CompareNoCase(m_failedChainSource) == 0 &&
+					(m_failedChainNode.IsEmpty() || m_chainNodes[i] == m_failedChainNode))
+				{
+					hop = static_cast<int>(i);
+					break;
+				}
+	}
+	RefreshChainView(hop);
+	PickChainHop(hop);
 }
 
 void CPage1::OnBnClickedCancel()
@@ -2697,13 +3588,17 @@ BOOL CPage1::StopProxy()
 		++m_tunRecoveryGeneration;
 		UpdateTunWatch(false);
 		ClearProxyRuntimeFailure();
-		if ((m_runningVmess || m_runningSubscription) && m_vmessCore)
+		if ((m_runningVmess || m_runningSubscription || m_runningManagedChain) && m_vmessCore)
 			m_vmessCore->Stop();
 		m_runningVmess = FALSE;
 		m_runningSubscription = FALSE;
+		m_runningManagedChain = false;
+		m_tunCoreTargetValid = false;
+		m_tunCoreTarget = {};
 		{
 			CSingleLock runtimeLock(&m_runtimeLock, TRUE);
 			m_runtimeSettingsValid = FALSE;
+			m_runtimeChainUnavailable = false;
 			ZeroMemory(&m_runtimeTimezone, sizeof(m_runtimeTimezone));
 		}
 		m_runtimeDirty = FALSE;
@@ -2748,7 +3643,7 @@ CString CPage1::QuicUdpWarning()
 
 void CPage1::OnDestroy()
 {
-	if (g_MainTab)
+	if (g_MainTab && !theApp.HasPendingConfigImport() && !theApp.IsFixedProxyHost())
 	{
 		g_ini.SetInt(L"options", L"LastProxyRunning", IsProxyRunning() ? 1 : 0);
 		CfgProxyItem selected;
@@ -2805,6 +3700,16 @@ void CPage1::OnBnClickedTestproxy()
 	++m_testGeneration; // Cancel/retry invalidates completion messages already queued.
 	m_testCompletionPending = false;
 	m_testCompletionDetail.Empty();
+	if (m_managedChainTesting)
+	{
+		m_chainConnectionTest.CancelAndJoin();
+		m_managedChainTesting = false;
+		m_bIsTesting = FALSE;
+		m_btnTest.SetWindowText(Localization::Get(L"action.test_current"));
+		UpdateChainButtons();
+		UpdateProxyTestStatus();
+		return;
+	}
 	// TODO: 在此添加控件通知处理程序代码
 	if (m_pTestProxy == NULL)
 	{
@@ -2851,12 +3756,63 @@ void CPage1::OnBnClickedTestproxy()
 
 	ClearChainProgress();
 	ProxyInfo testProxyInfo;
-	if (!GetRoute(&testProxyInfo, &m_testChain))
+	ResolvedProxyChain chainDetails;
+	if (!GetRoute(&testProxyInfo, &m_testChain, &chainDetails))
 	{
 		MessageBox(SettingsValidationMessage(),
 			Localization::Get(_T("test.invalid_title")), MB_ICONERROR);
 		m_staticTestProxy.SetStatus(Localization::Get(_T("status.invalid_config")), CStatusLabel::TONE_DANGER);
 		m_proxyTestPhase = PROXY_TEST_NONE;
+		return;
+	}
+	if (m_runningManagedChain && !m_chainMode && (IsVmessSelected() || IsSubscriptionSelected()))
+	{
+		// A single-node test must also leave the managed chain's SOCKS endpoint alone.
+		Vmess::MihomoChainHop hop;
+		if (IsVmessSelected())
+		{
+			hop.proxy.type = Vmess::CustomMihomoProbeEntry::VMESS;
+			if (!ReadAndValidateVmessFromUi(hop.proxy.vmess)) return;
+		}
+		else
+		{
+			Vmess::CoreTarget target;
+			Vmess::SubscriptionNode selected;
+			if (!ResolveSubscriptionTargetFromUi(target, selected))
+			{
+				MessageBox(SettingsValidationMessage(), Localization::Get(L"test.invalid_title"), MB_ICONERROR);
+				return;
+			}
+			std::vector<Vmess::SubscriptionNode> nodes;
+			const CString dir = ConfigStorage::Directory(ConfigStorage::Path()) + L"\\core-runtime";
+			hop.subscription = Vmess::SnapshotChainSubscription(
+				(LPCTSTR)VmessUi::FromUtf8(target.subscriptionCachePathUtf8), (LPCTSTR)dir, nodes);
+			hop.node = target.subscriptionNodeName;
+			if (!hop.subscription || std::count_if(nodes.begin(), nodes.end(),
+				[&](const Vmess::SubscriptionNode& node) { return node.name == hop.node; }) != 1)
+			{
+				m_staticTestProxy.SetStatus(Localization::Get(L"status.test_failed"), CStatusLabel::TONE_DANGER);
+				return;
+			}
+		}
+		chainDetails.managed.push_back(std::move(hop));
+	}
+	if (!chainDetails.managed.empty())
+	{
+		const CString dir = ConfigStorage::Directory(ConfigStorage::Path());
+		const HWND owner = m_hWnd;
+		const auto generation = m_testGeneration;
+		m_managedChainTesting = true;
+		m_bIsTesting = TRUE;
+		UpdateChainButtons();
+		m_btnTest.SetWindowText(Localization::Get(L"common.cancel"));
+		m_staticTestProxy.SetStatus(Localization::Get(m_chainMode ? L"profile.chain_testing" : L"status.testing"),
+			CStatusLabel::TONE_INFO);
+		m_chainConnectionTest.StartChainProbe(Vmess::ResolveDefaultCorePath(), (LPCTSTR)(dir + L"\\core-runtime"),
+			{MakeChainProbe(GetCurrentProfileName(), std::move(chainDetails), false)},
+			[owner, generation](const std::string&, Vmess::ChainProbeMeasurement result) {
+				::PostMessage(owner, WM_APP + 325, generation, result.elapsed);
+			});
 		return;
 	}
 	if (IsVmessSelected())
@@ -2943,6 +3899,21 @@ void CPage1::OnBnClickedTestproxy()
 	m_bIsTesting = TRUE;
 	UpdateChainButtons();
 
+}
+
+LRESULT CPage1::OnManagedChainTestResult(WPARAM generation, LPARAM elapsed)
+{
+	if (!m_managedChainTesting || generation != m_testGeneration) return 0;
+	m_managedChainTesting = false;
+	m_bIsTesting = FALSE;
+	m_btnTest.SetWindowText(Localization::Get(L"action.test_current"));
+	UpdateChainButtons();
+	const CString status = elapsed > 0 ? (m_chainMode ? Localization::Format(L"profile.chain_test_passed", (unsigned long)elapsed) :
+		Localization::Get(L"profile.isolated_test_passed")) :
+		Localization::Get(L"status.test_failed");
+	m_staticTestProxy.SetStatus(status, elapsed > 0 ? CStatusLabel::TONE_SUCCESS : CStatusLabel::TONE_DANGER);
+	if (g_MainTab) g_MainTab->GetPage3()->RefreshQuickProfileCombo();
+	return 0;
 }
 
 BOOL CPage1::StartProxyTestPhase(const PRCClient& client, int phase,
@@ -3474,25 +4445,22 @@ void CPage1::SaveEditedProfile(bool apply)
 	if (!SaveCurrentProfile(m_draftProfileName, apply))
 		return;
 
+	if (g_MainTab)
+		g_MainTab->GetPage3()->RefreshQuickProfileCombo();
+
 	if (!apply)
 	{
 		ShowProfileNotice(Localization::Get(L"profile.saved_only"), NULL, CStatusLabel::TONE_SUCCESS);
 		return;
 	}
 
-	if (g_MainTab)
+	if (m_proxyController.IsRunning())
 	{
-		if (CPage3* page3 = g_MainTab->GetPage3())
-		{
-			page3->InvalidateLatencyCache();
-			page3->RefreshQuickProfileCombo();
-		}
-	}
-
-	if (m_proxyController.IsRunning() && ApplyRuntimeSettings())
-	{
-		MessageBox(Localization::Get(_T("apply.saved_success")),
-			Localization::Get(_T("apply.saved_success_title")), MB_ICONINFORMATION);
+		if (ApplyRuntimeSettings())
+			MessageBox(Localization::Get(_T("apply.saved_success")),
+				Localization::Get(_T("apply.saved_success_title")), MB_ICONINFORMATION);
+		else
+			ShowProfileNotice(Localization::Get(L"profile.saved_apply_failed"), nullptr, CStatusLabel::TONE_DANGER);
 	}
 }
 
@@ -3505,6 +4473,13 @@ void CPage1::OnCfgoptDelete()
 		m_cfgls.GetLBText(idx, strName);
 		if (strName.GetLength() > 0)
 		{
+			const bool deletingChain = m_chainMode;
+			const CString group = m_chainGroup;
+			if (deletingChain && IsProxyRunning() && m_lastRunningProfileName.CompareNoCase(strName) == 0)
+			{
+				MessageBox(Localization::Get(L"experience.delete_in_use"), Localization::Get(L"profile.delete_title"), MB_OK | MB_ICONWARNING);
+				return;
+			}
 			CString prompt = Localization::Format(_T("profile.delete_confirm"), (LPCTSTR)strName);
 			// A hop of other chains: say which ones stop working.
 			std::vector<CString> users;
@@ -3527,17 +4502,20 @@ void CPage1::OnCfgoptDelete()
 				return;
 			}
 			m_cfgls.DeleteString(idx);
+			RefreshRunningChain(strName);
 			m_loadingProfile = TRUE;
 			m_cfgls.SetCurSel(-1);
 			m_cfgls.SetWindowText(strName);
 			m_loadingProfile = FALSE;
 			m_loadedProfileName.Empty();
 			m_draftProfileName = strName;
-			SetProfileDirty(TRUE);
+			SetProfileDirty(!deletingChain);
+			if (deletingChain) SelectChainGroup(group);
 			if (g_MainTab)
 			{
 				if (CPage3* page3 = g_MainTab->GetPage3())
 				{
+					page3->DeleteChainMeasurement(strName);
 					page3->InvalidateLatencyCache();
 					page3->RefreshQuickProfileCombo();
 				}
@@ -3549,6 +4527,7 @@ void CPage1::OnCfgoptDelete()
 void CPage1::UILoadCfg( CfgProxyItem *item )
 {
 	m_loadingProfile = TRUE;
+	m_emptyChainGroup = false;
 	m_chainMode = item ? item->bChain : FALSE;
     m_sshAuth.Load(item ? &item->pi : NULL);
 	m_vmessControls.Load((item && item->bVmess) ? &item->vmess : NULL);
@@ -3657,6 +4636,10 @@ void CPage1::UILoadCfg( CfgProxyItem *item )
 		UpdateChildFilterEnable();
 	}
 	m_chainHops = item ? item->chainHops : std::vector<CString>();
+	m_chainNodes = item ? item->chainNodes : std::vector<CString>();
+	m_chainNodes.resize(m_chainHops.size());
+	m_chainGroup = item ? item->chainGroup : CString();
+	RefreshChainGroupCombo();
 	RefreshChainView();
 	ExpandConfiguredOptions();
 	UpdateDnsRedirectEnable();
@@ -3684,6 +4667,8 @@ void CPage1::UIGetCfg( CfgProxyItem *item )
 	}
 	item->bChain = m_chainMode;
 	item->chainHops = m_chainHops;
+	item->chainNodes = m_chainNodes;
+	item->chainGroup = m_chainGroup;
 	item->bVmess = IsVmessSelected();
 	item->vmess = Vmess::VmessNode();
 	if (item->bVmess)
@@ -3933,7 +4918,7 @@ void CPage1::OnCbnSelchangeComboCfgs()
 	SelectProfileFromDisk(name);
 }
 
-BOOL CPage1::RefreshProfileNames()
+BOOL CPage1::RefreshProfileNames(bool chainGroupOnly)
 {
 	std::vector<CString> names;
 	if (!m_profileStore.ListNames(names))
@@ -3947,10 +4932,16 @@ BOOL CPage1::RefreshProfileNames()
 	m_loadingProfile = TRUE;
 	m_cfgls.ResetContent();
 	for (const CString& name : names)
-		m_cfgls.AddString(name);
+	{
+		CString group;
+		if (!chainGroupOnly || (GetProfileChainGroup(name, group) && group == m_chainGroup))
+			m_cfgls.AddString(name);
+	}
 	RefreshProfileEntries();
 	const BOOL removed = !m_loadedProfileName.IsEmpty() &&
-		m_cfgls.FindStringExact(-1, m_loadedProfileName) == CB_ERR;
+		std::none_of(names.begin(), names.end(), [&](const CString& name) {
+			return name.CompareNoCase(m_loadedProfileName) == 0;
+		});
 	m_cfgls.SetCurSel(selected ? m_cfgls.FindStringExact(-1, draft) : -1);
 	m_cfgls.SetWindowText(draft);
 	m_loadingProfile = FALSE;
@@ -3969,7 +4960,7 @@ BOOL CPage1::RefreshProfileNames()
 
 void CPage1::OnCbnDropdownComboCfgs()
 {
-	RefreshProfileNames();
+	RefreshProfileNames(m_chainMode);
 }
 
 void CPage1::SelectProfileFromDisk(const CString& name)
@@ -4015,7 +5006,9 @@ void CPage1::UpdateProxyTestStatus()
 	if (m_bIsTesting || !m_staticTestProxy.GetSafeHwnd())
 		return;
 
-	if (m_profileDirty && m_runtimeDirty)
+	if (m_chainMode && !m_emptyChainGroup && m_chainHops.size() < 2)
+		m_staticTestProxy.SetStatus(Localization::Get(L"profile.chain_too_short"), CStatusLabel::TONE_WARNING);
+	else if (m_profileDirty && m_runtimeDirty)
 		m_staticTestProxy.SetStatus(Localization::Get(_T("status.changes_unsaved_unapplied")), CStatusLabel::TONE_WARNING);
 	else if (m_runtimeDirty)
 		m_staticTestProxy.SetStatus(Localization::Get(_T("status.changes_unapplied")), CStatusLabel::TONE_WARNING);
@@ -4032,7 +5025,8 @@ void CPage1::UpdateProxyStateUi()
 	if (running)
 		EndFirstRunGuide();
 	m_OK.SetWindowText(Localization::Get(_T("action.start_proxy")));
-	m_OK.EnableWindow(!running);
+	const bool validHops = !m_chainMode || m_chainHops.size() >= 2;
+	m_OK.EnableWindow(!running && validHops);
 	m_Cancel.EnableWindow(running);
 	// One state button: Enable while inactive, Disable while active. Both stay
 	// real controls (IDOK/IDCANCEL) so automation and handlers are unchanged.
@@ -4045,13 +5039,13 @@ void CPage1::UpdateProxyStateUi()
 	{
 		m_btnSaveProfile.SetWindowText(Localization::Get(running
 			? _T("action.save_apply") : _T("common.save_profile")));
-		m_btnSaveProfile.EnableWindow(running
-			? (m_profileDirty || m_runtimeDirty) : m_profileDirty);
+		m_btnSaveProfile.EnableWindow(validHops && (running
+			? (m_profileDirty || m_runtimeDirty) : m_profileDirty));
 	}
 	if (m_btnSaveProfileOnly.GetSafeHwnd())
 	{
 		const bool shown = (m_btnSaveProfileOnly.GetStyle() & WS_VISIBLE) != 0;
-		m_btnSaveProfileOnly.EnableWindow(running && m_profileDirty);
+		m_btnSaveProfileOnly.EnableWindow(validHops && running && m_profileDirty);
 		if (shown != (running != FALSE))
 		{
 			m_btnSaveProfileOnly.ShowWindow(running ? SW_SHOWNA : SW_HIDE);
@@ -4059,6 +5053,7 @@ void CPage1::UpdateProxyStateUi()
 		}
 	}
 	UpdateWorkflowCard();
+	UpdateChainButtons();
 }
 
 BOOL CPage1::SavePendingProfile() { return !m_profileDirty || SaveCurrentProfile(m_draftProfileName); }
@@ -4074,12 +5069,28 @@ void CPage1::OnToggleAdvanced()
  m_advancedOpen = !m_advancedOpen; UpdateAdvancedCaption(); LayoutSettingsPage();
 }
 void CPage1::OnNewProfile() { NewProfile(FALSE); }
-void CPage1::OnNewChainProfile() { NewProfile(TRUE); }
-void CPage1::NewProfile(BOOL chain)
+void CPage1::OnNewChainProfile()
+{
+	if (m_bIsTesting) return;
+	CRenameCustomGroupDialog dialog(CString(), this, L"experience.new_chain", L"experience.chain_name");
+	if (dialog.DoModal() != IDOK) return;
+	std::vector<CString> names;
+	if (!m_profileStore.ListNames(names) || !ProfileIniSection::IsValidName(dialog.m_name) ||
+		std::any_of(names.begin(), names.end(), [&](const CString& name) { return name.CompareNoCase(dialog.m_name) == 0; }))
+	{
+		MessageBox(Localization::Get(L"experience.chain_name_invalid"), Localization::Get(L"experience.new_chain"), MB_OK | MB_ICONWARNING);
+		return;
+	}
+	NewProfile(TRUE, dialog.m_name);
+}
+
+void CPage1::NewProfile(BOOL chain, LPCTSTR explicitName)
 {
  if (m_bIsTesting || !ConfirmDiscardUnsavedChanges() || !RefreshProfileNames()) return;
+ const CString group = m_chainMode ? m_chainGroup : CString();
  CString base = Localization::Get(chain ? L"profile.new_chain_name" : L"profile.new_name"), name = base;
  for (int i = 2; m_cfgls.FindStringExact(-1, name) != CB_ERR; ++i) name.Format(L"%s %d", (LPCWSTR)base, i);
+	if (explicitName) name = explicitName;
  UILoadCfg(NULL);
 	if (chain)
 	{
@@ -4098,10 +5109,14 @@ void CPage1::NewProfile(BOOL chain)
 		UpdateChildFilterEnable();
 		UpdateDnsRedirectEnable();
 		SetChainMode(TRUE);
+		m_chainGroup = group;
+		RefreshChainGroupCombo();
 	}
  m_loadingProfile = TRUE; m_cfgls.SetCurSel(-1); m_cfgls.SetWindowText(name); m_loadingProfile = FALSE;
  m_draftProfileName = name; SetProfileDirty(TRUE); SetRuntimeDirty(TRUE);
- m_scrollY = 0; LayoutSettingsPage(); m_cfgls.SetFocus(); m_cfgls.SetEditSel(0, -1);
+ m_scrollY = 0; LayoutSettingsPage(); UpdateProfileTag();
+ auto& nameField = chain ? m_cfgls : m_configScope;
+ nameField.SetFocus(); nameField.SetEditSel(0, -1);
  UpdateProxyTestStatus();
 }
 
@@ -4202,6 +5217,26 @@ void CPage1::UpdateProfileTag()
 			accent = TRUE;
 	}
 	m_cfgls.SetFieldTag(tag, accent);
+	if (m_configScope.GetSafeHwnd())
+	{
+		CString title;
+		if (m_chainMode)
+		{
+			for (const auto& group : m_chainGroups)
+				if (group.id == m_chainGroup) { title = group.name; break; }
+			if (title.IsEmpty()) title = Localization::Get(L"profile.chain_default_group");
+			tag = Localization::Get(L"experience.chain_group");
+		}
+		else title = GetCurrentProfileName();
+		m_syncingScope = true;
+		COMBOBOXINFO info = {sizeof(info)};
+		if (::GetComboBoxInfo(m_configScope, &info)) ::SendMessage(info.hwndItem, EM_SETREADONLY, m_chainMode, 0);
+		CString old;
+		m_configScope.GetWindowText(old);
+		if (old != title) m_configScope.SetWindowText(title);
+		m_configScope.SetFieldTag(tag, accent);
+		m_syncingScope = false;
+	}
 }
 
 namespace
@@ -4362,7 +5397,26 @@ CChainRouteView::Node CPage1::ChainNode(int index) const
     node.name = m_chainHops[index];
     CfgProxyItem item; item.strName = node.name;
     if (!m_profileStore.Load(item)) node.host = Localization::Get(L"page1.chain_hop_missing");
-    else if (!CProxyProfileStore::IsChainHop(item)) node.host = Localization::Get(L"page1.chain_hop_invalid");
+    else if (item.bSubscription)
+    {
+        const CString name = m_chainNodes[index];
+        std::vector<Vmess::SubscriptionNode> nodes;
+        CString selected;
+        GetSubscriptionNodesForProfile(item.strName, nodes, selected);
+        const auto match = std::find_if(nodes.begin(), nodes.end(), [&](const Vmess::SubscriptionNode& n) {
+            return VmessUi::FromUtf8(n.name) == name;
+        });
+        node.name = name;
+        node.host = item.strName;
+        if (match != nodes.end())
+        {
+            node.protocol = VmessUi::FromUtf8(match->type);
+            node.protocol.MakeUpper();
+        }
+        else node.host += L" · " + Localization::Get(L"page1.chain_hop_missing");
+    }
+    else if (!item.bVmess && !CProxyProfileStore::IsChainHop(item))
+        node.host = Localization::Get(L"page1.chain_hop_invalid");
     else {
         node.protocol = (CString)item.pi.strProxyType;
         CString host = (CString)item.pi.strProxyHost;
@@ -4385,68 +5439,186 @@ void CPage1::RefreshChainView(int select)
 void CPage1::UpdateChainButtons()
 {
     if (!m_chainView.GetSafeHwnd()) return;
-    m_btnChainAdd.EnableWindow(!m_bIsTesting);
+    m_btnChainAdd.EnableWindow(!m_bIsTesting && !m_emptyChainGroup);
     m_chainView.SetEditable(!m_bIsTesting);
-    m_cfgls.EnableWindow(!m_bIsTesting);
+    m_cfgls.EnableWindow(!m_bIsTesting && !m_emptyChainGroup);
+	m_configScope.EnableWindow(!m_bIsTesting);
+	m_manageChainGroups.EnableWindow(!m_bIsTesting);
+	m_newChain.EnableWindow(!m_bIsTesting);
+	m_renameChain.EnableWindow(!m_bIsTesting && !m_loadedProfileName.IsEmpty());
+	m_deleteChain.EnableWindow(!m_bIsTesting && !m_loadedProfileName.IsEmpty() &&
+		(!IsProxyRunning() || m_lastRunningProfileName.CompareNoCase(m_loadedProfileName) != 0));
+	m_replaceExit.EnableWindow(!m_bIsTesting && !m_chainHops.empty());
     if (GetDlgItem(IDC_BUTTON_PROFILE_MENU)) GetDlgItem(IDC_BUTTON_PROFILE_MENU)->EnableWindow(!m_bIsTesting);
 }
 
 void CPage1::OnChainEdit()
 {
-    const int selected = m_chainView.Selected();
-    if (m_bIsTesting || !m_chainMode || selected < 0 || selected >= (int)m_chainHops.size()) return;
-    CfgProxyItem item; item.strName = m_chainHops[selected];
-    if (!m_profileStore.Load(item) || !CProxyProfileStore::IsChainHop(item))
-    {
-        ShowProfileNotice(Localization::Get(L"profile.load_failed"), NULL, CStatusLabel::TONE_DANGER);
-        return;
-    }
-    CChainNodeEditDialog dialog(m_profileStore, g_ini, item, this);
-    if (dialog.DoModal() != IDOK) return;
-    // Update the node in place: rebuilding would lose its page offset,
-    // selection, and the user's place in a long chain. Never save the chain draft.
-    for (int i = 0; i < (int)m_chainHops.size(); ++i)
-        if (m_chainHops[i].CompareNoCase(item.strName) == 0)
-            m_chainView.UpdateNode(i, ChainNode(i));
-    ClearChainProgress();
-    RefreshProfileEntries();
-    SetRuntimeDirty(TRUE);
-    if (!m_profileDirty && !m_runtimeDirty)
-        m_staticTestProxy.SetStatus(Localization::Get(L"chain.edit.saved"), CStatusLabel::TONE_INFO);
-    UpdateChainButtons();
+	const int selected = m_chainView.Selected();
+	if (m_chainMode && selected >= 0) PickChainHop(selected);
 }
 
 void CPage1::OnChainAdd()
 {
-    if (m_bIsTesting) return;
-	// Offer saved Server-mode SOCKS5/HTTP/SSH profiles that are not already hops
-	// (and not this profile itself).
-	std::vector<CString> names, offered;
+	PickChainHop(-1);
+}
+
+void CPage1::OnReplaceChainExit()
+{
+	if (!m_chainHops.empty()) PickChainHop(static_cast<int>(m_chainHops.size()) - 1);
+}
+
+void CPage1::PickChainHop(int replace)
+{
+	if (m_bIsTesting || m_emptyChainGroup || replace >= (int)m_chainHops.size()) return;
+	struct Source { CString name; LPCTSTR emptyKey = nullptr; };
+	struct Candidate { CString profile, node; size_t source; CString protocol, label; };
+	std::vector<Candidate> offered;
+	std::vector<Source> sources;
+	std::vector<CString> names, protocols;
 	m_profileStore.ListNames(names);
 	const CString self = GetCurrentProfileName();
-	CModernPopupMenu menu;
-	if (!menu.CreatePopupMenu()) return;
-	for (const CString& name : names)
+	const CString manualLabel = Localization::Get(L"experience.manual");
+	size_t manualSource = static_cast<size_t>(-1);
+	const auto used = [&](const CString& profile, const CString& node) {
+		for (size_t i = 0; i < m_chainHops.size(); ++i)
+			if (m_chainHops[i].CompareNoCase(profile) == 0 && m_chainNodes[i] == node)
+				return true;
+		return false;
+	};
+	const auto add = [&](const Candidate& item) {
+		offered.push_back(item);
+		if (std::find(protocols.begin(), protocols.end(), item.protocol) == protocols.end()) protocols.push_back(item.protocol);
+	};
+	for (const auto& name : names)
 	{
 		if (name.CompareNoCase(self) == 0) continue;
-		BOOL used = FALSE;
-		for (const CString& hop : m_chainHops) used = used || hop.CompareNoCase(name) == 0;
-		CfgProxyItem item;
+		CfgProxyItem item{};
 		item.strName = name;
-		if (used || !m_profileStore.Load(item) || !CProxyProfileStore::IsChainHop(item)) continue;
-		offered.push_back(name);
-		menu.AppendMenu(MF_STRING, offered.size(), name + L"  \x00b7  " + DescribeServer(item));
+		const bool loaded = m_profileStore.Load(item) != FALSE;
+		if (item.bSubscription || (!loaded && g_ini.GetString(ProfileIniSection::FromName(name), L"Type").CompareNoCase(L"SUBSCRIPTION") == 0))
+		{
+			const size_t source = sources.size();
+			const CString displayName = name.CompareNoCase(manualLabel) == 0 ?
+				name + L" · " + Localization::Get(L"profile.tag_subscription") : name;
+			sources.push_back({displayName});
+			std::vector<Vmess::SubscriptionNode> nodes;
+			CString current;
+			if (!loaded || !GetSubscriptionNodesForProfile(name, nodes, current))
+			{
+				sources[source].emptyKey = L"experience.subscription_unavailable";
+				continue;
+			}
+			if (nodes.empty())
+			{
+				sources[source].emptyKey = L"experience.subscription_no_cache";
+				continue;
+			}
+			const size_t before = offered.size();
+			std::map<std::string, unsigned> occurrences;
+			for (const auto& node : nodes) ++occurrences[node.name];
+			for (const auto& entry : nodes)
+			{
+				if (occurrences[entry.name] != 1 || entry.type == "direct" || entry.type == "pass" ||
+					entry.type == "compatible" || entry.type == "reject" || entry.type == "reject-drop") continue;
+				const CString node = VmessUi::FromUtf8(entry.name);
+				if (used(name, node)) continue;
+				CString protocol = VmessUi::FromUtf8(entry.type);
+				protocol.MakeUpper();
+				add({name, node, source, protocol, node + L"  ·  " + name + L"  ·  " + protocol});
+			}
+			if (offered.size() == before) sources[source].emptyKey = L"experience.subscription_no_usable_nodes";
+		}
+		else if (loaded && (item.bVmess || CProxyProfileStore::IsChainHop(item)) && !used(name, CString()))
+		{
+			if (manualSource == static_cast<size_t>(-1))
+			{
+				manualSource = sources.size();
+				sources.push_back({manualLabel});
+			}
+			const CString protocol = item.bVmess ? CString(L"VMESS") : CString(item.pi.strProxyType);
+			add({name, CString(), manualSource, protocol, name + L"  ·  " + DescribeServer(item)});
+		}
 	}
-	if (offered.empty())
-		menu.AppendMenu(MF_STRING | MF_GRAYED, 0, Localization::Get(L"page1.chain_add_none"));
-	CRect anchor;
-	m_btnChainAdd.GetWindowRect(&anchor);
-	const UINT selected = menu.TrackPopupMenu(TPM_RETURNCMD | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
-		anchor.left, anchor.bottom, this);
-	if (!selected || selected > offered.size())
-		return;
-	m_chainHops.push_back(offered[selected - 1]);
-	RefreshChainView((int)m_chainHops.size() - 1);
+	CExperienceDialog dialog(this, Localization::Get(replace < 0 ? L"experience.add_node" : L"experience.edit_node"), 625, 377);
+	std::vector<size_t> shown;
+	int selection = -1;
+	auto refresh = [&] {
+		CString term;
+		dialog.GetDlgItemText(0x3001, term);
+		term.Trim(); term.MakeLower();
+		const int source = (int)dialog.SendDlgItemMessage(0x3002, CB_GETCURSEL);
+		const int protocol = (int)dialog.SendDlgItemMessage(0x3003, CB_GETCURSEL);
+		dialog.SendDlgItemMessage(0x3004, LB_RESETCONTENT);
+		shown.clear();
+		selection = -1;
+		for (size_t i = 0; i < offered.size(); ++i)
+		{
+			const auto& item = offered[i];
+			CString name = item.node.IsEmpty() ? item.profile : item.node;
+			name.MakeLower();
+			if ((!term.IsEmpty() && name.Find(term) < 0) ||
+				(source > 0 && item.source != static_cast<size_t>(source - 1)) ||
+				(protocol > 0 && item.protocol != protocols[protocol - 1])) continue;
+			if (dialog.SendDlgItemMessage(0x3004, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>((LPCTSTR)item.label)) >= 0)
+				shown.push_back(i);
+		}
+		const LPCTSTR emptyKey = source > 0 && source <= static_cast<int>(sources.size()) ? sources[source - 1].emptyKey : nullptr;
+		dialog.SetDlgItemText(0x3005, shown.empty() ? Localization::Get(emptyKey ? emptyKey : L"experience.no_nodes") : CString());
+		dialog.Enable(IDOK, false);
+	};
+	dialog.initialize = [&] {
+		const DWORD combo = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST;
+		dialog.Add(L"STATIC", Localization::Get(L"experience.node_search"), SS_NOPREFIX, 0, 14, 12, 265, 20);
+		dialog.Add(L"STATIC", Localization::Get(L"experience.source"), SS_NOPREFIX, 0, 290, 12, 173, 20);
+		dialog.Add(L"STATIC", Localization::Get(L"experience.protocol"), SS_NOPREFIX, 0, 474, 12, 137, 20);
+		dialog.Add(L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 0x3001, 14, 35, 265, 27);
+		dialog.Add(L"COMBOBOX", L"", combo, 0x3002, 290, 35, 173, 220);
+		dialog.Add(L"COMBOBOX", L"", combo, 0x3003, 474, 35, 137, 220);
+		dialog.Add(L"LISTBOX", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+			0x3004, 14, 73, 597, 221);
+		dialog.Add(L"STATIC", L"", SS_NOPREFIX, 0x3005, 14, 301, 597, 24);
+		dialog.Button(Localization::Get(L"experience.use_node"), IDOK, 410, 334, 100);
+		dialog.Button(Localization::Get(L"common.cancel"), IDCANCEL, 519, 334, 92);
+		auto fill = [&](UINT id, LPCTSTR all, const std::vector<CString>& values) {
+			const CString first = Localization::Get(all);
+			dialog.SendDlgItemMessage(id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((LPCTSTR)first));
+			for (const auto& value : values)
+				dialog.SendDlgItemMessage(id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((LPCTSTR)value));
+			dialog.SendDlgItemMessage(id, CB_SETCURSEL, 0);
+		};
+		std::vector<CString> sourceNames;
+		for (const auto& source : sources) sourceNames.push_back(source.name);
+		fill(0x3002, L"experience.all_sources", sourceNames);
+		fill(0x3003, L"experience.all_protocols", protocols);
+		refresh();
+	};
+	dialog.command = [&](UINT id, UINT code) {
+		if ((id == 0x3001 && code == EN_CHANGE) || ((id == 0x3002 || id == 0x3003) && code == CBN_SELCHANGE))
+			refresh();
+		else if (id == 0x3004 && (code == LBN_SELCHANGE || code == LBN_DBLCLK))
+		{
+			selection = (int)dialog.SendDlgItemMessage(id, LB_GETCURSEL);
+			dialog.Enable(IDOK, selection >= 0);
+			if (selection >= 0 && code == LBN_DBLCLK) dialog.EndDialog(IDOK);
+		}
+		else return false;
+		return true;
+	};
+	if (dialog.DoModal() != IDOK || selection < 0 || selection >= (int)shown.size()) return;
+	const auto& item = offered[shown[selection]];
+	const int index = replace >= 0 ? replace : static_cast<int>(m_chainHops.size());
+	if (replace >= 0)
+	{
+		m_chainHops[index] = item.profile;
+		m_chainNodes[index] = item.node;
+	}
+	else
+	{
+		m_chainHops.push_back(item.profile);
+		m_chainNodes.push_back(item.node);
+	}
+	RefreshChainView(index);
 	OnProfileFieldChanged();
 }
 
@@ -4454,8 +5626,11 @@ void CPage1::OnChainMove(int from, int to)
 {
     if (m_bIsTesting || from < 0 || to < 0 || from >= (int)m_chainHops.size() || to >= (int)m_chainHops.size() || from == to) return;
     const CString node = m_chainHops[from];
+    const CString subscriptionNode = m_chainNodes[from];
     m_chainHops.erase(m_chainHops.begin() + from);
     m_chainHops.insert(m_chainHops.begin() + to, node);
+    m_chainNodes.erase(m_chainNodes.begin() + from);
+    m_chainNodes.insert(m_chainNodes.begin() + to, subscriptionNode);
     RefreshChainView(to);
     OnProfileFieldChanged();
 }
@@ -4466,6 +5641,7 @@ void CPage1::OnChainRemove()
 	const int selected = m_chainView.Selected();
 	if (selected < 0) return;
 	m_chainHops.erase(m_chainHops.begin() + selected);
+	m_chainNodes.erase(m_chainNodes.begin() + selected);
 	RefreshChainView(min(selected, (int)m_chainHops.size() - 1));
 	OnProfileFieldChanged();
 }
@@ -4760,12 +5936,14 @@ void CPage1::HandleSubscriptionRefreshComplete(const Vmess::SubscriptionRefreshR
 		{
 			if (CPage3* page3 = g_MainTab->GetPage3())
 			{
-				page3->InvalidateLatencyCache(L"SUB:" + profileName);
+				page3->InvalidateLatencyCache();
 				page3->RefreshQuickProfileCombo();
 			}
 		}
 
-		if (m_proxyController.IsRunning() && m_runningSubscription &&
+		RefreshRunningChain(profileName);
+		if (m_chainMode && !m_bIsTesting) RefreshChainView(m_chainView.Selected());
+		if (!theApp.IsFixedProxyHost() && m_proxyController.IsRunning() && m_runningSubscription &&
 			!profileName.IsEmpty() && m_lastRunningProfileName.CompareNoCase(profileName) == 0 &&
 			!updated.selectedNode.empty())
 		{
@@ -4797,6 +5975,7 @@ void CPage1::HandleSubscriptionRefreshComplete(const Vmess::SubscriptionRefreshR
 				SnapshotRunningConnectionDetails(
 					false, NULL, true, profileName, selectedInfo,
 					resolved, ProxyChain(), curSettings);
+				RememberUnifiedProxy();
 				if (g_MainTab && g_MainTab->GetPage3())
 					g_MainTab->GetPage3()->OnTimezoneRouteChanged();
 				if (CWnd* mainWnd = AfxGetMainWnd())
@@ -4837,6 +6016,69 @@ void CPage1::HandleSubscriptionRefreshComplete(const Vmess::SubscriptionRefreshR
 		else
 			ShowProfileNotice(Localization::Get(L"sub.refresh_failed_title"), msg, CStatusLabel::TONE_DANGER);
 	}
+}
+
+void CPage1::RefreshRunningChain(const CString& source)
+{
+	if (source.IsEmpty() || !m_proxyController.IsRunning() || !m_lastRunningIsChain ||
+		std::none_of(m_runningChainProfile.chainHops.begin(), m_runningChainProfile.chainHops.end(),
+			[&](const CString& hop) { return hop.CompareNoCase(source) == 0; }))
+		return;
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		if (m_runtimeChainUnavailable) return;
+	}
+	CString error, name;
+	ResolvedProxyChain route;
+	if (!m_profileStore.ResolveProfileChain(m_runningChainProfile, route, error, name))
+	{
+		const CString reason = name.IsEmpty() ? Localization::Get(error) : Localization::Format(error, (LPCTSTR)name);
+		{
+			CSingleLock lock(&m_runtimeLock, TRUE);
+			m_runtimeChainUnavailable = true;
+			m_runtimeChainFailure = reason;
+			m_failedChainSource = source;
+			m_failedChainNode = error == L"profile.chain_node_unavailable" ? name : CString();
+			ResetAutoLanguageRouteLocked();
+		}
+		++m_tunRecoveryGeneration;
+		m_tunCoreTargetValid = false;
+		m_tunCoreTarget = {};
+		if (m_runningManagedChain && m_vmessCore) m_vmessCore->Stop();
+		ResetRuntimeTimezoneForRouteChange();
+		if (g_MainTab)
+		{
+			g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+			g_MainTab->ShowTransientStatus(reason, CStatusLabel::TONE_DANGER);
+		}
+		if (CWnd* window = AfxGetMainWnd()) window->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
+		return;
+	}
+	if (route.managed.empty()) return;
+	ProxyInfo proxy;
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		proxy = m_ProxyInfo;
+	}
+	ChainSwitchGuard switchGuard(m_runtimeLock, m_switchingChainTransport, true);
+	if (!PrepareChainCore(m_lastRunningProfileName, route, &proxy, FALSE, TRUE))
+	{
+		if (g_MainTab) g_MainTab->ShowTransientStatus(Localization::Get(L"profile.chain_verify_failed"),
+			CStatusLabel::TONE_DANGER);
+		return;
+	}
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		m_ProxyInfo = proxy;
+		ResetAutoLanguageRouteLocked();
+	}
+	m_runningChainNodes = std::move(route.nodes);
+	++m_tunRecoveryGeneration;
+	m_tunCoreTargetValid = m_vmessCore->CopyActiveTarget(VmessUi::ToUtf8(m_lastRunningProfileName), m_tunCoreTarget);
+	m_timezoneCoreRouteRevision = L"chain:" + VmessUi::FromUtf8(m_tunCoreTarget.chainIdentity);
+	switchGuard.Complete();
+	if (g_MainTab) g_MainTab->GetPage3()->OnTimezoneRouteChanged();
+	if (CWnd* window = AfxGetMainWnd()) window->PostMessage(WM_PROXY_STATUS_CHANGED, 0, 0);
 }
 
 void CPage1::OnSubRefreshClicked()
@@ -4926,6 +6168,7 @@ BOOL CPage1::GetSubscriptionNodesForProfile(
 
 BOOL CPage1::SwitchSubscriptionNode(LPCTSTR profileName, LPCTSTR nodeName, BOOL startIfStopped)
 {
+	if (theApp.IsFixedProxyHost()) return FALSE;
 	if (m_tunDecision) return FALSE;
 	if (!profileName || !profileName[0] || !nodeName || !nodeName[0] || m_bIsTesting)
 		return FALSE;
@@ -5032,6 +6275,7 @@ BOOL CPage1::SwitchSubscriptionNode(LPCTSTR profileName, LPCTSTR nodeName, BOOL 
 		SnapshotRunningConnectionDetails(
 			false, NULL, true, CString(profileName), &selectedInfo,
 			resolved, ProxyChain(), curSettings);
+		RememberUnifiedProxy();
 		ClearProxyRuntimeFailure();
 		if (g_MainTab)
 		{
@@ -5133,7 +6377,7 @@ void CPage1::OnVmessStopCore()
 		return;
 	m_vmessCore->Stop();
 	m_vmessControls.SetCoreStatus(m_vmessCore->GetSnapshot());
-	if ((m_runningVmess || m_runningSubscription) && m_proxyController.IsRunning())
+	if ((m_runningVmess || m_runningSubscription || m_runningManagedChain) && m_proxyController.IsRunning())
 		StopProxy();
 	LayoutSettingsPage();
 }
@@ -5171,7 +6415,7 @@ LRESULT CPage1::OnVmessCoreStateChanged(WPARAM, LPARAM)
 
 BOOL CPage1::IsVmessCoreBlockingLaunch(CString* reason) const
 {
-	if (!m_runningVmess && !m_runningSubscription)
+	if (!m_runningVmess && !m_runningSubscription && !m_runningManagedChain)
 		return FALSE;
 	if (m_vmessCore && m_vmessCore->IsReady())
 		return FALSE;
@@ -5182,7 +6426,7 @@ BOOL CPage1::IsVmessCoreBlockingLaunch(CString* reason) const
 
 void CPage1::RecordVmessLaunchedProcess(DWORD pid, ULONGLONG createTime, LPCTSTR name)
 {
-	if ((!m_runningVmess && !m_runningSubscription) || !m_vmessCore || pid == 0)
+	if ((!m_runningVmess && !m_runningSubscription && !m_runningManagedChain) || !m_vmessCore || pid == 0)
 		return;
 	m_vmessCore->RecordLaunchedProcess(pid, createTime, name ? std::wstring(name) : std::wstring());
 }
@@ -5195,10 +6439,7 @@ void CPage1::RestoreLastSessionState()
 
 bool CPage1::CanAutomaticallyProbeLatency() const
 {
-	if (m_tunDecision) return false;
-	if (IsProxyRunning()) return true;
-	TunConflict::ActiveAdapter adapter;
-	return !TunConflict::Read(adapter) || adapter.id.IsEmpty();
+	return !m_tunDecision;
 }
 
 bool CPage1::ConfirmTunStart(bool monitored, TunConflict::ActiveAdapter& adapter)
@@ -5258,19 +6499,25 @@ void CPage1::CheckRunningTun()
 	TunConflict::ActiveAdapter adapter;
 	const bool valid = TunConflict::Read(adapter);
 	const auto action = TunConflict::Observe(true, m_tunAcknowledged.id, valid, adapter.id);
-	if (action == TunConflict::Action::None) return;
+	const bool outboundChanged = valid && adapter.id == m_tunAcknowledged.id &&
+		adapter.outboundInterface != m_tunAcknowledged.outboundInterface && m_tunCoreTargetValid;
+	if (action == TunConflict::Action::None && !outboundChanged) return;
 
 	const CString profile = g_MainTab->GetRunningProfileName();
 	const bool vmess = !!m_runningVmess, subscription = !!m_runningSubscription;
-	const bool managed = vmess || subscription;
-	if (action == TunConflict::Action::Recover)
+	const bool managedChain = m_runningManagedChain;
+	const bool managed = vmess || subscription || managedChain;
+	if (action == TunConflict::Action::Recover || outboundChanged)
 	{
-		UpdateTunWatch(true);
-		g_MainTab->AddLogText(0, L"TUN mode disabled; recovering active proxy node.\r\n");
+		const bool rebind = adapter.outboundInterface != m_tunAcknowledged.outboundInterface;
+		UpdateTunWatch(true, adapter);
+		g_MainTab->AddLogText(0, outboundChanged ? L"Outbound interface changed; rebinding active proxy node.\r\n" :
+			L"TUN mode disabled; recovering active proxy node.\r\n");
 		if (managed && m_tunCoreTargetValid)
 		{
 			auto target = m_tunCoreTarget;
 			target.recoverConnections = true;
+			target.forceReload = target.forceReload || rebind;
 			const HWND owner = m_hWnd;
 			const UINT_PTR generation = ++m_tunRecoveryGeneration;
 			{
@@ -5320,9 +6567,17 @@ void CPage1::CheckRunningTun()
 			TunConflict::ActiveAdapter currentAdapter;
 			if (!TunConflict::Read(currentAdapter) ||
 				(!currentAdapter.id.IsEmpty() && currentAdapter.id != adapter.id)) currentAdapter = adapter;
-			started = RestartTunTransport(profile, currentAdapter, vmess, subscription, managed ? &result.endpoint : nullptr);
+			started = RestartTunTransport(profile, currentAdapter, vmess, subscription, managedChain, managed ? &result.endpoint : nullptr);
 		}
-		if (started) m_runtimeDirty = runtimeWasDirty;
+		if (started)
+		{
+			m_runtimeDirty = runtimeWasDirty;
+			if (managed)
+			{
+				m_tunCoreTarget = target;
+				m_tunCoreTargetValid = true;
+			}
+		}
 		if (!started)
 			g_MainTab->ShowTransientStatus(Localization::Get(L"tun.recovery_failed"), CStatusLabel::TONE_DANGER);
 	}
@@ -5331,22 +6586,22 @@ void CPage1::CheckRunningTun()
 
 LRESULT CPage1::OnTunRecovered(WPARAM generation, LPARAM succeeded)
 {
-	if (generation != m_tunRecoveryGeneration || !IsProxyRunning() || !m_tunWatching ||
-		!m_tunAcknowledged.id.IsEmpty()) return 0;
+	if (generation != m_tunRecoveryGeneration || !IsProxyRunning() || !m_tunWatching) return 0;
 
-	const bool managed = m_runningVmess || m_runningSubscription;
+	const bool managed = m_runningVmess || m_runningSubscription || m_runningManagedChain;
 	Vmess::SessionEndpoint endpoint;
 	if (managed)
 		endpoint = m_vmessCore->GetSnapshot().endpoint;
-	const bool recovered = RestartTunTransport(g_MainTab->GetRunningProfileName(), {},
-		!!m_runningVmess, !!m_runningSubscription, succeeded && managed ? &endpoint : nullptr);
+	const auto adapter = m_tunAcknowledged;
+	const bool recovered = RestartTunTransport(g_MainTab->GetRunningProfileName(), adapter,
+		!!m_runningVmess, !!m_runningSubscription, m_runningManagedChain, succeeded && managed ? &endpoint : nullptr);
 	g_MainTab->ShowTransientStatus(Localization::Get(recovered && succeeded ? L"tun.recovered" : L"tun.recovery_failed"),
 		recovered && succeeded ? CStatusLabel::TONE_SUCCESS : CStatusLabel::TONE_DANGER);
 	return 0;
 }
 
 bool CPage1::RestartTunTransport(const CString& profile, const TunConflict::ActiveAdapter& adapter, bool vmess,
-	bool subscription, const Vmess::SessionEndpoint* endpoint)
+	bool subscription, bool managedChain, const Vmess::SessionEndpoint* endpoint)
 {
 	// Stop the event thread first. Its shutdown closes PRC connections and
 	// clears DoH and SSH state before a fresh listener accepts connections.
@@ -5372,12 +6627,13 @@ bool CPage1::RestartTunTransport(const CString& profile, const TunConflict::Acti
 	}
 	if (!m_proxyController.Start(this, g_MainTab->GetPage2(), g_MainTab->GetPage3()))
 	{
-		if ((vmess || subscription) && m_vmessCore) m_vmessCore->Stop();
+		if ((vmess || subscription || managedChain) && m_vmessCore) m_vmessCore->Stop();
 		{
 			CSingleLock lock(&m_runtimeLock, TRUE);
 			m_runtimeSettingsValid = FALSE;
 		}
 		m_runningVmess = m_runningSubscription = FALSE;
+		m_runningManagedChain = false;
 		UpdateTunWatch(false);
 		g_MainTab->SetRunningProfile(nullptr, FALSE);
 		g_MainTab->GetPage3()->OnTimezoneRouteChanged();
@@ -5387,6 +6643,7 @@ bool CPage1::RestartTunTransport(const CString& profile, const TunConflict::Acti
 	}
 	m_runningVmess = vmess;
 	m_runningSubscription = subscription;
+	m_runningManagedChain = managedChain;
 	g_MainTab->SetRunningProfile(profile, TRUE);
 	ClearProxyRuntimeFailure();
 	// Re-register after recycling the listener and recheck the latest snapshot.
@@ -5407,13 +6664,17 @@ void CPage1::SnapshotRunningConnectionDetails(
 	const Vmess::SubscriptionNode* subNode,
 	const ProxyInfo& proxyInfo,
 	const ProxyChain& chain,
-	const ProxySettingsInfo& settings)
+	const ProxySettingsInfo& settings,
+	const ResolvedProxyChain* chainDetails)
 {
 	++m_tunRecoveryGeneration;
-	m_tunCoreTargetValid = (isVmess || isSubscription) && m_vmessCore &&
+	m_runningManagedChain = chainDetails && !chainDetails->managed.empty();
+	m_tunCoreTargetValid = (isVmess || isSubscription || m_runningManagedChain) && m_vmessCore &&
 		m_vmessCore->CopyActiveTarget(VmessUi::ToUtf8(subName), m_tunCoreTarget);
 	m_timezoneCoreRouteRevision.Empty();
-	if (isSubscription || (isVmess && vmessNode))
+	if (m_runningManagedChain && m_tunCoreTargetValid)
+		m_timezoneCoreRouteRevision = L"chain:" + VmessUi::FromUtf8(m_tunCoreTarget.chainIdentity);
+	else if (isSubscription || (isVmess && vmessNode))
 	{
 		std::string digest;
 		CString selected;
@@ -5443,8 +6704,24 @@ void CPage1::SnapshotRunningConnectionDetails(
 	m_lastRunningEndpoint.Empty();
 	m_lastRunningRouting.Empty();
 	m_lastRunningIsChain = false;
+	m_runningChainNodes.clear();
+	m_runningChainGroupName.Empty();
 
-	if (isSubscription && subNode)
+	if (chainDetails)
+	{
+		m_lastRunningIsChain = true;
+		m_runningChainNodes = chainDetails->nodes;
+		m_runningChainProfile.strName = subName;
+		m_runningChainProfile.chainHops = m_chainHops;
+		m_runningChainProfile.chainNodes = m_chainNodes;
+		m_runningChainProfile.chainGroup = m_chainGroup;
+		std::vector<ChainProfileGroup> groups;
+		GetChainGroups(groups);
+		for (const auto& group : groups)
+			if (group.id == m_chainGroup) m_runningChainGroupName = group.name;
+		m_lastRunningMethod = Localization::Format(L"badge.detail_method_chain", (int)m_runningChainNodes.size());
+	}
+	else if (isSubscription && subNode)
 	{
 		m_lastRunningSubName = subName;
 		m_lastRunningSubNodeName = VmessUi::FromUtf8(subNode->name);
@@ -5471,15 +6748,6 @@ void CPage1::SnapshotRunningConnectionDetails(
 		if (host.Find(L':') >= 0 && host.Left(1) != L"[")
 			host = L"[" + host + L"]";
 		m_lastRunningEndpoint.Format(L"%s:%u", static_cast<LPCTSTR>(host), static_cast<unsigned>(vmessNode->port));
-	}
-	else if (chain.size() > 1)
-	{
-		m_lastRunningIsChain = true;
-		m_lastRunningMethod = Localization::Format(L"badge.detail_method_chain", static_cast<int>(chain.size()));
-		CString route;
-		for (size_t i = 0; i < m_chainHops.size(); ++i)
-			route += (route.IsEmpty() ? L"" : L" \x2192 ") + m_chainHops[i];
-		m_lastRunningEndpoint = route;
 	}
 	else
 	{
@@ -5554,7 +6822,22 @@ void CPage1::ClearProxyRuntimeFailure()
 CProxyBadgeOverlay::BadgeState CPage1::GetProxyBadgeState()
 {
 	CProxyBadgeOverlay::BadgeState state;
+	state.canPin = m_lastRunningIsChain && m_proxyController.IsRunning();
 	auto appendDetailLines = [&](CString& detail, const CString& speedSuffix) {
+		if (m_lastRunningIsChain && !m_runningChainNodes.empty())
+		{
+			detail += L"\n" + m_runningChainGroupName + L" / " + m_lastRunningProfileName;
+			for (size_t i = 0; i < m_runningChainNodes.size(); ++i)
+			{
+				const auto& hop = m_runningChainNodes[i];
+				const auto key = i == 0 ? L"chain.hop_entry" :
+					i + 1 == m_runningChainNodes.size() ? L"chain.hop_exit" : L"chain.hop_relay";
+				detail += L"\n" + Localization::Get(key) + L"  " + hop.name + L" · " + hop.protocol;
+				if (!hop.source.IsEmpty()) detail += L" · " + hop.source;
+			}
+			if (!m_runningChainNodes.back().host.IsEmpty())
+				detail += L"\n" + Localization::Format(L"badge.detail_server", (LPCTSTR)m_runningChainNodes.back().host);
+		}
 		if (!m_lastRunningSubName.IsEmpty())
 			detail += L"\n" + Localization::Format(L"badge.detail_subscription", static_cast<LPCTSTR>(m_lastRunningSubName));
 		if (!m_lastRunningMethod.IsEmpty())
@@ -5591,11 +6874,25 @@ CProxyBadgeOverlay::BadgeState CPage1::GetProxyBadgeState()
 	CString displayName = (m_runningSubscription && !m_lastRunningSubNodeName.IsEmpty())
 		? m_lastRunningSubNodeName
 		: profileName;
+	if (m_lastRunningIsChain && !m_runningChainNodes.empty())
+		displayName = Localization::Get(L"badge.chain_tag") + L" " + m_runningChainNodes.back().name;
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		if (m_runtimeChainUnavailable)
+		{
+			state.active = true;
+			state.tone = CProxyBadgeOverlay::TONE_ERROR;
+			state.text = Localization::Format(L"badge.error", (LPCTSTR)displayName);
+			state.detailText = state.text;
+			appendDetailLines(state.detailText, CString());
+			return state;
+		}
+	}
 
 	CString protocol;
-	if (m_runningVmess || m_runningSubscription)
+	if (m_runningVmess || m_runningSubscription || m_runningManagedChain)
 	{
-		protocol = m_runningSubscription
+		protocol = m_runningManagedChain && !m_runningChainNodes.empty() ? m_runningChainNodes.back().protocol : m_runningSubscription
 			? (!m_lastRunningSubNodeType.IsEmpty() ? m_lastRunningSubNodeType : Localization::Get(L"profile.tag_subscription"))
 			: CString(L"VMESS");
 		state.active = true;
@@ -5622,8 +6919,8 @@ CProxyBadgeOverlay::BadgeState CPage1::GetProxyBadgeState()
 		CSingleLock runtimeLock(&m_runtimeLock, TRUE);
 		if (!m_runtimeSettingsValid)
 			return state;
-		if (m_runtimeChain.size() > 1)
-			protocol = Localization::Get(L"profile.tag_chain");
+		if (m_lastRunningIsChain && !m_runningChainNodes.empty())
+			protocol = m_runningChainNodes.back().protocol;
 		else
 		{
 			protocol = (CString)m_ProxyInfo.strProxyType;

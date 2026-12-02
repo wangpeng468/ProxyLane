@@ -14,7 +14,7 @@
 namespace
 {
 	const size_t kMaxEntries = 128;
-	// Only the recent-history operations and profile deletion participate.
+	// The recent-history operations and profile identity changes participate.
 	// Ordinary independent INI settings still use the Windows APIs directly.
 	class HistoryLock
 	{
@@ -294,6 +294,12 @@ BOOL RecentApplications::DeleteProfile(const CString& profile, const CString& pa
  });
  if (saved) InvalidateCache(path, id, TRUE);
  return saved;
+}
+
+BOOL RecentApplications::UpdateProfileBinding(const CString& path, const std::function<bool(const CString&)>& edit)
+{
+ HistoryLock lock(path);
+ return lock.Valid() && ConfigStorage::Update(path, edit);
 }
 
 BOOL RecentApplications::Store::ReadBound(std::vector<Entry>& entries, CString& identity, BOOL create) const

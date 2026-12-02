@@ -19,6 +19,7 @@ public:
     struct BadgeState
     {
         bool active = false;
+        bool canPin = false;
         BadgeTone tone = TONE_ACTIVE;
         CString text;
         CString detailText;
@@ -74,6 +75,7 @@ private:
     void DestroyBadgeEntry(BadgeEntry& entry);
     void SyncAllTargetWindows();
     void UpdateHoverTooltip();
+    void TogglePinnedTooltip(HWND badge);
     void HideHoverTooltip();
     void DestroyHoverTooltip();
     HWND CreateBadgeWindow();
@@ -115,6 +117,9 @@ private:
     BadgeTone m_lastTone = TONE_ACTIVE;
     HWND m_tooltipHwnd = NULL;
     HWND m_hoveredTarget = NULL;
+    HWND m_pinnedTarget = NULL;
+    HWND m_suppressedHoverTarget = NULL;
+    bool m_canPin = false;
     CString m_tooltipRenderedText;
     BadgeTone m_tooltipRenderedTone = TONE_ACTIVE;
     int m_tooltipRenderedDpi = 0;

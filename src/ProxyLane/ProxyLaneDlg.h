@@ -76,6 +76,7 @@ protected:
 	CString m_tunAdapter;
 	bool m_tunIgnored = false;
 	void FailAutomation(int exitCode);
+	int LaunchAutomationTarget(const AutomationOptions& options, AutomationProcessIdentity& process);
 	BOOL RefreshProfileCommandServer();
 	BOOL RegisterFileDropTarget(CWnd* window);
 	void BeginFileDrag();

@@ -9,6 +9,22 @@
 #define WM_LAUNCH_PANEL_PROFILE (WM_APP + 322)
 #define WM_LAUNCH_PANEL_EDIT (WM_APP + 323)
 #define WM_LAUNCH_PANEL_SHORTCUT (WM_APP + 324)
+#define WM_LAUNCH_PANEL_BINDING (WM_APP + 325)
+
+class CLaunchTileTip : public CWnd
+{
+public:
+	void Show(CWnd* owner, const CRect& anchor, const CString& heading, const CString& text);
+protected:
+	afx_msg void OnPaint();
+	afx_msg LRESULT OnNcHitTest(CPoint) { return HTTRANSPARENT; }
+	DECLARE_MESSAGE_MAP()
+private:
+	CString m_heading, m_text;
+	CFont m_headingFont, m_bodyFont;
+	CRect m_headingBounds, m_bodyBounds;
+	int m_dpi = 0;
+};
 
 // A native, keyboard-accessible button painted as a quiet text link.
 class CLaunchProfileLink : public CButton
@@ -45,6 +61,7 @@ public:
 		HICON icon;
 		CString name;
 		CString tip;
+		CString fixedProxy;
 		BOOL lightIcon; // white-on-transparent icon (Store apps); drawn on a dark plate
 		BOOL elevated;
 		BOOL pinned;
@@ -113,6 +130,8 @@ private:
 	void UpdateTileLayout();
 	void RebuildTooltips();
 	void ClearTooltips();
+	void ShowTileTip(int index);
+	void HideTileTip();
 	void ChangePage(int direction);
 	void EnsureFocusVisible();
 	int PageWidth() const;
@@ -161,6 +180,7 @@ private:
 	int m_recentTitleWidth;
 	int m_actionWidth;
 	CToolTipCtrl m_tooltip;
+	CLaunchTileTip m_tileTip;
 	int m_tipCount;
 	int m_busyTile;
 	BOOL m_pointerDown;

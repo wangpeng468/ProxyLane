@@ -326,6 +326,8 @@ void CProxyBadgeOverlay::DestroyBadgeEntry(BadgeEntry& entry)
 
 void CProxyBadgeOverlay::ClearAllBadges()
 {
+    m_pinnedTarget = NULL;
+    m_suppressedHoverTarget = NULL;
     for (auto& pair : m_badges)
     {
         if (pair.second)
@@ -343,6 +345,9 @@ LRESULT CALLBACK CProxyBadgeOverlay::BadgeWndProc(HWND hwnd, UINT msg, WPARAM wP
     case WM_SETCURSOR:
         ::SetCursor(::LoadCursor(NULL, IDC_HAND));
         return TRUE;
+    case WM_LBUTTONDOWN:
+        if (s_instance) s_instance->TogglePinnedTooltip(hwnd);
+        return 0;
     case WM_LBUTTONDBLCLK:
         if (s_instance && s_instance->m_activateMain)
             s_instance->m_activateMain();
@@ -396,6 +401,20 @@ void CProxyBadgeOverlay::DestroyHoverTooltip()
     m_tooltipRenderedDpi = 0;
 }
 
+void CProxyBadgeOverlay::TogglePinnedTooltip(HWND badge)
+{
+    if (!m_canPin) return;
+    for (const auto& pair : m_badges)
+        if (pair.second && pair.second->badgeHwnd == badge)
+        {
+            const bool unpin = m_pinnedTarget == pair.first;
+            m_pinnedTarget = unpin ? NULL : pair.first;
+            m_suppressedHoverTarget = unpin ? pair.first : NULL;
+            UpdateHoverTooltip();
+            return;
+        }
+}
+
 bool CProxyBadgeOverlay::GetVisualWindowBounds(HWND hwnd, RECT& outRect)
 {
     if (!hwnd || !::IsWindow(hwnd))
@@ -442,6 +461,8 @@ void CProxyBadgeOverlay::SyncAllTargetWindows()
     }
     m_lastDetailText = state.detailText;
     m_lastTone = state.tone;
+    m_canPin = state.canPin;
+    if (!m_canPin) m_pinnedTarget = m_suppressedHoverTarget = NULL;
 
     EnumContext ctx;
     ctx.selfPid = ::GetCurrentProcessId();
@@ -572,16 +593,30 @@ void CProxyBadgeOverlay::UpdateHoverTooltip()
         return;
     }
 
+    const auto pinned = m_badges.find(m_pinnedTarget);
+    if (pinned == m_badges.end()) m_pinnedTarget = NULL;
+    HWND hitTarget = m_pinnedTarget;
+    const BadgeEntry* hitEntry = m_pinnedTarget ? pinned->second.get() : NULL;
+
     POINT pt = {};
-    if (!::GetCursorPos(&pt))
+    if (!hitEntry && !::GetCursorPos(&pt))
     {
         HideHoverTooltip();
         return;
     }
+    if (!hitEntry && m_suppressedHoverTarget)
+    {
+        const auto suppressed = m_badges.find(m_suppressedHoverTarget);
+        if (suppressed != m_badges.end() && suppressed->second &&
+            ::PtInRect(&suppressed->second->lastRect, pt))
+        {
+            HideHoverTooltip();
+            return;
+        }
+        m_suppressedHoverTarget = NULL;
+    }
 
-    HWND hitTarget = NULL;
-    const BadgeEntry* hitEntry = NULL;
-    for (const auto& pair : m_badges)
+    if (!hitEntry) for (const auto& pair : m_badges)
     {
         const HWND target = pair.first;
         const BadgeEntry* entry = pair.second.get();
@@ -598,7 +633,7 @@ void CProxyBadgeOverlay::UpdateHoverTooltip()
         }
     }
 
-    if (!hitTarget || !hitEntry)
+    if (!hitTarget || !hitEntry || !hitEntry->visible)
     {
         HideHoverTooltip();
         return;
@@ -647,16 +682,28 @@ void CProxyBadgeOverlay::UpdateHoverTooltip()
     }
 
     const CRect nextRect(tipRect);
-    if (!m_tooltipVisible || nextRect != m_tooltipLastRect || m_hoveredTarget != hitTarget)
+    const bool pin = m_pinnedTarget == hitTarget;
+    const bool badgeTopmost = (::GetWindowLongPtrW(hitEntry->badgeHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    const bool tipTopmost = (::GetWindowLongPtrW(m_tooltipHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    const bool topmost = !pin || badgeTopmost;
+    if (tipTopmost && !topmost)
+        ::SetWindowPos(m_tooltipHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    const HWND aboveBadge = pin ? ::GetWindow(hitEntry->badgeHwnd, GW_HWNDPREV) : NULL;
+    if (!m_tooltipVisible || nextRect != m_tooltipLastRect || m_hoveredTarget != hitTarget ||
+        tipTopmost != topmost || (pin && aboveBadge != m_tooltipHwnd))
     {
+        HWND insertAfter = topmost ? HWND_TOPMOST : HWND_TOP;
+        if (aboveBadge && (::GetWindowLongPtrW(aboveBadge, GWL_EXSTYLE) & WS_EX_TOPMOST) ==
+            (topmost ? WS_EX_TOPMOST : 0))
+            insertAfter = aboveBadge;
         ::SetWindowPos(
             m_tooltipHwnd,
-            HWND_TOPMOST,
+            insertAfter,
             nextRect.left,
             nextRect.top,
             nextRect.Width(),
             nextRect.Height(),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | (insertAfter == m_tooltipHwnd ? SWP_NOZORDER : 0));
         m_tooltipLastRect = nextRect;
         m_hoveredTarget = hitTarget;
         m_tooltipVisible = true;
@@ -830,6 +877,12 @@ void CProxyBadgeOverlay::RenderTooltip(HWND tipHwnd, const CString& detailText, 
 
 void CProxyBadgeOverlay::RenderBadge(HWND badgeHwnd, const CString& text, BadgeTone tone, int dpi, CSize& outSize)
 {
+    // A shortcut can show a badge before the main window paints.
+    if (!UiTheme::EnsureGdiplus())
+    {
+        outSize = CSize(0, 0);
+        return;
+    }
     auto S = [dpi](int v) { return ProxyBadgeGeometry::ScaleDip(v, dpi); };
 
     const float fontSizePx = static_cast<float>(S(12));

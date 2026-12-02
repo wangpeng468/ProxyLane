@@ -99,6 +99,12 @@ public:
         return MihomoApi::CloseAllConnections(apiPort, apiSecret, outError);
     }
 
+    bool CheckSingleSelection(uint16_t apiPort, const std::string& apiSecret,
+        const std::string& group, const std::string& member) override
+    {
+        return MihomoApi::CheckSingleSelection(apiPort, apiSecret, group, member);
+    }
+
     void Stop() override
     {
         m_sidecar.Stop();
@@ -329,6 +335,20 @@ void CoreManager::SetAutoRecoverOnStartup(bool enabled)
     PersistSessionState();
 }
 
+void CoreManager::RenameProfile(const std::string& oldName, const std::string& newName)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (m_stoppingThread) return;
+        ControlTask task;
+        task.kind = ControlTask::TASK_RENAME_PROFILE;
+        task.profileName = oldName;
+        task.renamedProfile = newName;
+        m_queue.push_back(std::move(task));
+    }
+    m_queueCv.notify_one();
+}
+
 CoreStatusSnapshot CoreManager::GetSnapshot() const
 {
     CoreStatusSnapshot snap;
@@ -503,6 +523,15 @@ void CoreManager::ControlThreadLoop()
         {
             HandleUnexpectedExit(task.exitedGeneration);
         }
+        else if (task.kind == ControlTask::TASK_RENAME_PROFILE)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_stateMutex);
+                if (m_activeProfileName != task.profileName) continue;
+                m_activeProfileName = std::move(task.renamedProfile);
+            }
+            PersistSessionState();
+        }
     }
 }
 
@@ -510,6 +539,13 @@ bool CoreManager::ValidateTarget(const CoreTarget& target, ValidationError& erro
 {
     if (target.kind == CoreTarget::Kind::Vmess)
         return ValidateNode(target.vmessNode, error);
+    if (target.kind == CoreTarget::Kind::Chain)
+    {
+        if (target.chain.size() >= 2 && !target.chainIdentity.empty())
+            return true;
+        error.code = "profile.chain_invalid_hop";
+        return false;
+    }
 
     if (target.subscriptionCachePathUtf8.empty())
     {
@@ -540,9 +576,41 @@ bool CoreManager::BuildTargetConfig(
             target.vmessNode, endpoint.port, endpoint.user, endpoint.pass,
             apiPort, apiSecret, outConfig, error);
     }
+    if (target.kind == CoreTarget::Kind::Chain)
+        return BuildMihomoChainConfig(target.chain, endpoint.port, endpoint.user, endpoint.pass,
+            apiPort, apiSecret, outConfig, error);
     return BuildMihomoSubscriptionConfig(
         target.subscriptionCachePathUtf8, endpoint.port, endpoint.user, endpoint.pass,
         apiPort, apiSecret, outConfig, error);
+}
+
+bool CoreManager::VerifyChain(uint16_t apiPort, const std::string& apiSecret, const CoreTarget& target)
+{
+    for (size_t i = 0; i < target.chain.size(); ++i)
+        if (!m_backend->CheckSingleSelection(apiPort, apiSecret, ChainPolicyName(i), ChainMemberName(target.chain[i], i)))
+            return false;
+    return true;
+}
+
+void CoreManager::RestoreCoreAfterChainFailure(const CoreTarget& previous, const SessionEndpoint& endpoint,
+    uint16_t apiPort, const std::string& apiSecret)
+{
+    // A timed-out PUT might still be running. Stop that instance before restoring.
+    UnregisterExitWait();
+    m_backend->Stop();
+    std::string log, errorCode, errorDetail;
+    if (!TryLaunchCore(previous, endpoint, apiPort, apiSecret, log, errorCode, errorDetail))
+    {
+        UpdateState(CoreState::Failed, errorCode, errorDetail);
+        return;
+    }
+    uint64_t generation;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_lastLog = log;
+        generation = ++m_generation;
+    }
+    RegisterExitWaitLocked(m_backend->ProcessHandle(), generation);
 }
 
 void CoreManager::CleanupRuntimeArtifacts()
@@ -641,6 +709,14 @@ bool CoreManager::TryLaunchCore(
             return false;
         }
     }
+    if (target.kind == CoreTarget::Kind::Chain && !VerifyChain(apiPort, apiSecret, target))
+    {
+        outCoreLog = m_backend->RecentLog();
+        m_backend->Stop();
+        RemoveFileIfExists(bootstrapPath);
+        outErrorCode = "profile.chain_verify_failed";
+        return false;
+    }
 
     outCoreLog = m_backend->RecentLog();
     return true;
@@ -694,16 +770,19 @@ OperationResult CoreManager::HandleStartOrSwitch(const std::string& profileName,
     // 4. Hot-switch while mihomo is already running (without restarting process or changing SOCKS5 endpoint!).
     if (hadRunningCore && previousEndpoint.IsValid())
     {
-        const bool sameRecoveryTarget = target.recoverConnections && hasActiveTarget &&
+        const bool sameRecoveryTarget = target.recoverConnections && !target.forceReload && hasActiveTarget &&
             activeProfile == profileName && activeTarget.kind == target.kind &&
             (target.kind == CoreTarget::Kind::Subscription
                 ? (activeTarget.subscriptionCachePathUtf8 == target.subscriptionCachePathUtf8 &&
                    activeTarget.subscriptionNodeName == target.subscriptionNodeName)
-                : SerializeNodeJson(activeTarget.vmessNode) == SerializeNodeJson(target.vmessNode));
+                : target.kind == CoreTarget::Kind::Chain
+                    ? activeTarget.chainIdentity == target.chainIdentity
+                    : SerializeNodeJson(activeTarget.vmessNode) == SerializeNodeJson(target.vmessNode));
         if (sameRecoveryTarget)
         {
             std::string error;
             if (m_backend->WaitReady(previousEndpoint.port, existingApiPort, existingApiSecret, m_options.readyTimeoutMs) &&
+                (target.kind != CoreTarget::Kind::Chain || VerifyChain(existingApiPort, existingApiSecret, target)) &&
                 (target.kind != CoreTarget::Kind::Subscription ||
                  m_backend->SelectProxy(existingApiPort, existingApiSecret, kSelectGroupName, target.subscriptionNodeName, error)) &&
                 m_backend->CloseAllConnections(existingApiPort, existingApiSecret, error))
@@ -793,12 +872,16 @@ OperationResult CoreManager::HandleStartOrSwitch(const std::string& profileName,
         }
 
         std::string reloadErr;
+        const bool chainChange = hasActiveTarget && (target.kind == CoreTarget::Kind::Chain ||
+            activeTarget.kind == CoreTarget::Kind::Chain);
         if (!m_backend->ReloadConfig(existingApiPort, existingApiSecret, fullConfig, reloadErr))
         {
             result.ok = false;
             result.errorCode = "vmess.err_config_test";
             result.errorDetail = reloadErr.empty() ? "Failed to hot-reload core configuration." : reloadErr;
             result.coreLog = m_backend->RecentLog();
+            if (chainChange)
+                RestoreCoreAfterChainFailure(activeTarget, previousEndpoint, existingApiPort, existingApiSecret);
             return result;
         }
 
@@ -811,8 +894,23 @@ OperationResult CoreManager::HandleStartOrSwitch(const std::string& profileName,
                 result.errorCode = "sub.err_select_node";
                 result.errorDetail = selectErr;
                 result.coreLog = m_backend->RecentLog();
+                if (chainChange)
+                    RestoreCoreAfterChainFailure(activeTarget, previousEndpoint, existingApiPort, existingApiSecret);
                 return result;
             }
+        }
+        if (target.kind == CoreTarget::Kind::Chain && !VerifyChain(existingApiPort, existingApiSecret, target))
+        {
+            result.errorCode = "profile.chain_verify_failed";
+            result.coreLog = m_backend->RecentLog();
+            if (chainChange)
+                RestoreCoreAfterChainFailure(activeTarget, previousEndpoint, existingApiPort, existingApiSecret);
+            else
+            {
+                HandleStop(false);
+                UpdateState(CoreState::Failed, result.errorCode, {});
+            }
+            return result;
         }
 
         {
@@ -992,6 +1090,11 @@ void CoreManager::HandleStop(bool preserveRunningFlag)
         std::lock_guard<std::mutex> lk(m_stateMutex);
         if (!preserveRunningFlag)
             m_wasCoreRunning = false;
+        if (m_activeTarget.kind == CoreTarget::Kind::Chain)
+        {
+            m_activeTarget = {};
+            m_hasActiveTarget = false;
+        }
         m_apiPort = 0;
         m_apiSecret.clear();
         if (!finalLog.empty())
@@ -1099,6 +1202,7 @@ void CoreManager::UpdateState(CoreState state, const std::string& errCode, const
 
 void CoreManager::PersistSessionState()
 {
+    std::lock_guard<std::mutex> writeLock(m_persistMutex);
     PersistedSessionState persisted;
     {
         std::lock_guard<std::mutex> lk(m_stateMutex);

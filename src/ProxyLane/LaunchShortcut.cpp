@@ -1,7 +1,9 @@
 #include "stdafx.h"
 #include "LaunchShortcut.h"
+#include "AppProxyBinding.h"
 #include "ConfigStorage.h"
 #include "Localization.h"
+#include "ProxyProfileStore.h"
 #include <atlbase.h>
 #include <afxdlgs.h>
 #include <shlobj.h>
@@ -148,17 +150,20 @@ LaunchShortcut::DecodeResult LaunchShortcut::Decode(const InstalledApplications:
     return Decoded;
 }
 
-HRESULT LaunchShortcut::Create(const CString& destination, const CString& profile, const RecentApplications::Entry& entry)
+HRESULT LaunchShortcut::Create(const CString& destination, const AutomationOptions& route, const CString& label,
+    const RecentApplications::Entry& entry)
 {
     InstalledApplications::Application app;
-    if (profile.IsEmpty() || !RecentApplications::Resolve(entry, app)) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    if ((route.proxyMode == LaunchProxyMode::Named && route.profileName.IsEmpty()) ||
+        (route.proxyMode == LaunchProxyMode::Fixed && !route.proxyTarget.IsValid())) return E_INVALIDARG;
+    if (!RecentApplications::Resolve(entry, app)) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     AutomationOptions decoded;
     InstalledApplications::Application original;
     DecodeResult state = Decode(app, original, decoded);
     if (state == Invalid) return E_INVALIDARG;
     if (state == Decoded) app = original;
-    AutomationOptions options;
-    options.enabled = options.shortcut = TRUE; options.profileName = profile;
+    AutomationOptions options = route;
+    options.enabled = options.shortcut = TRUE;
     options.applicationName = entry.app.name;
     options.targetPath = app.IsPackaged() ? app.aumid : app.path;
     options.initialArguments = app.arguments; options.workingDirectory = app.workingDirectory;
@@ -202,7 +207,7 @@ HRESULT LaunchShortcut::Create(const CString& destination, const CString& profil
     if (SUCCEEDED(result)) result = link->SetPath(executable);
     if (SUCCEEDED(result)) result = link->SetArguments(arguments);
     if (SUCCEEDED(result)) result = link->SetWorkingDirectory(ConfigStorage::Directory(executable));
-    if (SUCCEEDED(result)) result = link->SetDescription(entry.app.name + L" (" + profile + L") - ProxyLane");
+    if (SUCCEEDED(result)) result = link->SetDescription(entry.app.name + L" (" + label + L") - ProxyLane");
     if (SUCCEEDED(result)) result = link->SetIconLocation(iconPath, iconIndex);
     CComQIPtr<IPersistFile> file(link);
     // Write alongside the destination, then replace atomically. A failed export
@@ -233,13 +238,37 @@ BOOL LaunchShortcut::Start(const AutomationOptions& options)
     return ShellExecuteEx(&info);
 }
 
-BOOL LaunchShortcut::PromptCreate(CWnd* owner, const CString& profile, const RecentApplications::Entry& entry,
+BOOL LaunchShortcut::PromptCreate(CWnd* owner, const RecentApplications::Entry& entry,
     const std::function<BOOL()>& stillCurrent)
 {
-    CString name = entry.app.name + L" (" + profile + (entry.elevated ? L", " + Localization::Get(L"recent.elevated") : CString()) + L")";
+    InstalledApplications::Application app, original;
+    AutomationOptions route, decoded;
+    if (!RecentApplications::Resolve(entry, app)) return FALSE;
+    const DecodeResult state = Decode(app, original, decoded);
+    if (state == Invalid) return FALSE;
+    if (state == Decoded) app = original;
+    const auto binding = AppProxyBinding::Read(app, route.proxyTarget);
+    CfgProxyItem profile{};
+    if (binding == AppProxyBinding::Lookup::Invalid ||
+        (binding == AppProxyBinding::Lookup::Found && !AppProxyBinding::LoadProfile(route.proxyTarget, profile)))
+    {
+        owner->MessageBox(Localization::Get(L"app_proxy.invalid_target"),
+            Localization::Get(L"shortcut.title"), MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+    route.proxyMode = binding == AppProxyBinding::Lookup::Found ? LaunchProxyMode::Fixed : LaunchProxyMode::Unified;
+    const CString label = route.proxyMode == LaunchProxyMode::Fixed ?
+        Localization::Get(L"app_proxy.fixed") + L" · " + AppProxyBinding::Description(route.proxyTarget, L" · ") :
+        Localization::Get(L"app_proxy.follow");
+
+    const CString tail = (entry.elevated || decoded.elevated ?
+        L" · " + Localization::Get(L"recent.elevated") : CString()) + L"）";
+    const int available = 159 - tail.GetLength();
+    const CString appName = entry.app.name.Left(max(1, available - label.GetLength()));
+    CString name = appName + L"（" + label.Right(max(1, available - appName.GetLength())) + tail;
     for (int i = 0; i < name.GetLength(); ++i)
         if (name[i] < 32 || CString(L"\\/:*?\"<>|").Find(name[i]) >= 0) name.SetAt(i, L'_');
-    name = name.Left(160); name.TrimRight(L" ."); name += L".lnk";
+    name += L".lnk";
     WCHAR desktop[MAX_PATH] = {};
     SHGetFolderPath(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, desktop);
     const CString filter = Localization::Get(L"shortcut.filter"), title = Localization::Get(L"shortcut.create");
@@ -251,7 +280,7 @@ BOOL LaunchShortcut::PromptCreate(CWnd* owner, const CString& profile, const Rec
     {
         owner->MessageBox(Localization::Get(L"shortcut.extension"), title, MB_OK | MB_ICONWARNING); return FALSE;
     }
-    const HRESULT result = Create(destination, profile, entry);
+    const HRESULT result = Create(destination, route, label, entry);
     if (FAILED(result))
     {
         const CString error = ConfigStorage::ErrorText(HRESULT_FACILITY(result) == FACILITY_WIN32 ? HRESULT_CODE(result) : ERROR_INVALID_DATA);
@@ -290,10 +319,23 @@ int LaunchShortcut::ChooseProfile(HWND owner, const CString& shortcutProfile, co
 
 void LaunchShortcut::ReportFailure(const AutomationOptions& options, int exitCode)
 {
-    if (!options.shortcut || !exitCode) return;
+    if (!options.shortcut || !exitCode || exitCode == AUTOMATION_EXIT_CANCELLED) return;
     if (exitCode == AUTOMATION_EXIT_POLICY_BLOCKED) {
         ::MessageBox(NULL, Localization::Format(L"dialog.launch_policy_blocked", static_cast<LPCTSTR>(options.targetPath)),
             Localization::Get(L"dialog.launch_policy_title"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        return;
+    }
+    if (options.proxyMode != LaunchProxyMode::Named)
+    {
+        CString label = options.proxyMode == LaunchProxyMode::Fixed ?
+            AppProxyBinding::Description(options.proxyTarget) : Localization::Get(L"app_proxy.follow");
+        if (label.IsEmpty()) label = Localization::Get(L"app_proxy.fixed");
+        const CString target = options.applicationName.IsEmpty() ? options.targetPath : options.applicationName;
+        const CString message = exitCode == AUTOMATION_EXIT_ROUTE_INVALID && options.proxyMode == LaunchProxyMode::Unified ?
+            Localization::Format(L"app_proxy.unified_missing", (LPCTSTR)target) :
+            Localization::Format(exitCode == AUTOMATION_EXIT_ROUTE_INVALID ? L"app_proxy.route_missing" :
+                L"app_proxy.launch_failed", (LPCTSTR)target, (LPCTSTR)label);
+        ::MessageBox(NULL, message, Localization::Get(L"shortcut.title"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
         return;
     }
     LPCTSTR key = exitCode == AUTOMATION_EXIT_PROFILE_INVALID ? L"shortcut.profile_missing" :

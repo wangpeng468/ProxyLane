@@ -19,6 +19,8 @@ namespace MihomoApi
 
 // Verifies mihomo external-controller is reachable on 127.0.0.1:apiPort via GET /version.
 bool CheckVersion(uint16_t apiPort, const std::string& secret, DWORD timeoutMs = 1000);
+bool CheckSingleSelection(uint16_t apiPort, const std::string& secret,
+    const std::string& group, const std::string& expected, DWORD timeoutMs = 1000);
 
 // Hot-reloads mihomo runtime configuration via PUT /configs?force=true {"payload": "..."}.
 bool ReloadConfigPayload(

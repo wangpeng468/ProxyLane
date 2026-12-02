@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include "VmessConfig.h"
+#include "SessionEndpointStore.h"
 
 #include <atomic>
 #include <cstdint>
@@ -21,6 +22,21 @@
 
 namespace Vmess
 {
+
+struct ChainProbeMeasurement
+{
+    DWORD elapsed = 0;
+    DWORD bytes = 0;
+    BOOL limited = FALSE;
+};
+
+struct ChainProbeRequest
+{
+    std::string name;
+    std::vector<MihomoChainHop> managed;
+    std::function<ChainProbeMeasurement(const SessionEndpoint&, HANDLE)> measure;
+    std::string routeKey;
+};
 
 struct CustomProbeTarget
 {
@@ -87,6 +103,10 @@ public:
         DWORD delayTimeoutMs,
         ItemCallback onItemResult,
         CompletionCallback onCompleted);
+    void StartChainProbe(const std::wstring& coreExePath, const std::wstring& runtimeDir,
+        std::vector<ChainProbeRequest> requests,
+        std::function<void(const std::string&, ChainProbeMeasurement)> onItem,
+        CompletionCallback onCompleted = {});
 
 private:
     void SetEphemeralProcess(HANDLE processHandle);
@@ -95,6 +115,7 @@ private:
     std::atomic<bool> m_cancelled{ false };
     std::mutex m_procMutex;
     HANDLE m_ephemeralProcess = NULL;
+    HANDLE m_chainCancel = NULL;
     std::thread m_worker;
 };
 

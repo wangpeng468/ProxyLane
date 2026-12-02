@@ -65,6 +65,22 @@ int ProfileShareCodecTestsMain()
     assert(code.find_first_of(" \r\n\t+=") == std::string::npos);
     assert(ProfileShare::Base64Url("f") == "Zg");
     assert(ProfileShare::Base64Url("fo") == "Zm8");
+    {
+        const char* feature = "timezone.follow-proxy.v1";
+        assert(!ProfileShare::RequiredFeatures(original).count(feature));
+        Json timezone = original;
+        timezone["timezone_mode"] = 1;
+        const auto automatic = ProfileShare::Encode(timezone);
+        assert(automatic.find(ProfileShare::ExtensiblePrefix) == 0);
+        assert(ProfileShare::Decode(automatic) == timezone);
+        assert(ProfileShare::RequiredFeatures(timezone).count(feature));
+        RejectValue(timezone);
+        RejectWith(V3({{"required_features", Json::array()}, {"profile", timezone}}), "share.feature_mismatch");
+        timezone["timezone_mode"] = 0;
+        timezone["manual_timezone"] = "Tokyo Standard Time";
+        assert(ProfileShare::RequiredFeatures(timezone).count(feature));
+        assert(ProfileShare::Decode(ProfileShare::Encode(timezone)) == timezone);
+    }
     assert(ProfileShare::Base64Url("foo") == "Zm9v");
     {
         Json brackets = original;
@@ -242,6 +258,20 @@ int ProfileShareCodecTestsMain()
     ProfileShare::StoreDohPreferences(combined, ProfileShare::LegacyDohUrl, ProfileShare::LegacyDohBootstrap);
     assert(ProfileShare::Encode(combined).find(ProfileShare::KeyPrefix) == 0);
     assert(ProfileShare::Decode(ProfileShare::Encode(combined)) == combined);
+    Json languageProfile = original;
+    languageProfile["language_override_mode"] = 2;
+    languageProfile["manual_language_tag"] = "zh-CN";
+    Json languageEnvelope = {{"profile", languageProfile},
+        {"required_features", Json::array({"language.override.v1"})}};
+    assert(ProfileShare::Encode(languageProfile) == V3(languageEnvelope));
+    assert(ProfileShare::Decode(V3(languageEnvelope)) == languageProfile);
+    languageEnvelope["profile"]["language_override_mode"] = 0;
+    assert(ProfileShare::Encode(languageEnvelope["profile"]) == V3(languageEnvelope));
+    languageEnvelope["profile"]["manual_language_tag"] = "fr-FR";
+    RejectWith(V3(languageEnvelope), "share.invalid_fields");
+    languageEnvelope["profile"]["manual_language_tag"] = "en-US";
+    languageEnvelope["required_features"] = Json::array();
+    RejectWith(V3(languageEnvelope), "share.feature_mismatch");
     std::cout << "Profile sharing v1/v2/v3 compatibility, feature negotiation and rejection tests passed\n";
     return 0;
 }

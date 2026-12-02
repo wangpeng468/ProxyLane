@@ -2,6 +2,7 @@
 #include <iostream>
 
 #include "ProxyTransportPolicy.h"
+#include "ProxyOptionPreset.h"
 
 int main()
 {
@@ -43,6 +44,34 @@ int main()
 	assert(!ProxyTransportPolicy::UsesGoncTlsPsk(NULL));
 	profile.reserved = PROXY_TRANSPORT_PLAIN;
 	assert(!ProxyTransportPolicy::UsesGoncTlsPsk(&profile));
+
+	// Anti-WebRTC-leak option presets by protocol kind.
+	using namespace ProxyOptionPreset;
+	assert(ClassifyProtocol(true, true, true, PROXYTYPE_SOCKS5) == ProtocolKind::Chain);
+	assert(ClassifyProtocol(false, true, false, PROXYTYPE_SOCKS5) == ProtocolKind::Vmess);
+	assert(ClassifyProtocol(false, false, true, PROXYTYPE_SOCKS5) == ProtocolKind::Subscription);
+	assert(ClassifyProtocol(false, false, false, PROXYTYPE_SOCKS5) == ProtocolKind::Socks5);
+	assert(ClassifyProtocol(false, false, false, PROXYTYPE_HTTP11) == ProtocolKind::Http);
+	assert(ClassifyProtocol(false, false, false, PROXYTYPE_SSH) == ProtocolKind::Ssh);
+	assert(ClassifyProtocol(false, false, false, PROXYTYPE_NOPROXY) == ProtocolKind::Direct);
+
+	for (ProtocolKind k : { ProtocolKind::Socks5, ProtocolKind::Vmess, ProtocolKind::Subscription })
+	{
+		const RecommendedOptions rec = ComputeRecommended(k, PSI_DNSOPT_LOCAL);
+		assert(rec.hookTcp && rec.hookUdp && !rec.blockUdp && rec.blockIpv6 && rec.blockPing && rec.hookChildProcess);
+		assert(rec.dnsOpt == PSI_DNSOPT_REMOTE && rec.redirectPrivateDns);
+		const RecommendedOptions dohRec = ComputeRecommended(k, PSI_DNSOPT_DOH);
+		assert(dohRec.dnsOpt == PSI_DNSOPT_DOH && !dohRec.redirectPrivateDns);
+	}
+	for (ProtocolKind k : { ProtocolKind::Http, ProtocolKind::Ssh, ProtocolKind::Chain })
+	{
+		const RecommendedOptions rec = ComputeRecommended(k, PSI_DNSOPT_LOCAL);
+		assert(rec.hookTcp && !rec.hookUdp && rec.blockUdp && rec.blockIpv6 && rec.blockPing && rec.hookChildProcess);
+		assert(rec.dnsOpt == PSI_DNSOPT_REMOTE && rec.redirectPrivateDns);
+	}
+	const RecommendedOptions directRec = ComputeRecommended(ProtocolKind::Direct, PSI_DNSOPT_REMOTE);
+	assert(directRec.hookTcp && !directRec.hookUdp && !directRec.blockUdp && !directRec.blockIpv6 && !directRec.blockPing);
+	assert(directRec.dnsOpt == PSI_DNSOPT_LOCAL && !directRec.redirectPrivateDns);
 
 	std::cout << "Proxy transport policy tests passed" << std::endl;
 	return 0;

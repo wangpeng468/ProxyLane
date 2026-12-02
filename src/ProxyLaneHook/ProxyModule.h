@@ -201,6 +201,13 @@ public:
 	}
 	virtual BOOL IsSystemProxyIsolationEnabled() { return FALSE; }
 	virtual DWORD GetProxyLanguage() { return PROXY_LANGUAGE_SYSTEM; }
+	virtual BOOL GetTcpProxyRoute(const LPPRCClient client, LPProxyInfo proxy, LPProxySettingsInfo settings,
+		LPProxyInfo chain, INT capacity, INT* count)
+	{
+		if (!GetProxyInfo(client, proxy) || !GetProxySettings(settings)) return FALSE;
+		*count = proxy->GetProxyType() == PROXYTYPE_NOPROXY ? 0 : GetProxyChain(client, chain, capacity);
+		return TRUE;
+	}
 };
 
 
@@ -392,6 +399,8 @@ public:
 
 BOOL WINAPI QueryTimezoneHttps(const ProxyInfo* route, int count, DWORD source,
     DWORD timeout, char* body, DWORD capacity, DWORD* length);
+BOOL WINAPI MeasureProxyChainHttps(const ProxyInfo* route, int count, BOOL download, HANDLE cancel,
+    DWORD* elapsed, DWORD* bytes, BOOL* limited);
 IGlobalProxy* WINAPI GetGlobalProxyInstance();
 BOOL WINAPI ReleaseGlobalProxyInstance();
 // Internal child-guard state generated when the DLL first creates the global

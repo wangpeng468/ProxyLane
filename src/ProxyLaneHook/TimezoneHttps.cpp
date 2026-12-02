@@ -15,8 +15,11 @@ namespace
     public:
         CProxyChainLayers layers;
         DWORD deadline;
+        HANDLE cancel;
         bool connected = false, closed = false, failed = false;
-        explicit Tunnel(DWORD limit) : deadline(limit) {}
+        explicit Tunnel(DWORD limit, HANDLE cancelled = NULL) : deadline(limit), cancel(cancelled) {}
+        bool Cancelled() const { return cancel && WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0; }
+        bool TimedOut() const { return static_cast<LONG>(deadline - GetTickCount()) <= 0; }
         ~Tunnel()
         {
             Close();
@@ -35,20 +38,21 @@ namespace
         bool Dispatch()
         {
             LONG left = static_cast<LONG>(deadline - GetTickCount());
+            const DWORD count = cancel ? 1 : 0;
             if (failed || closed || left <= 0 ||
-                MsgWaitForMultipleObjects(0, NULL, FALSE, left, QS_ALLINPUT) != WAIT_OBJECT_0)
+                MsgWaitForMultipleObjects(count, cancel ? &cancel : NULL, FALSE, left, QS_ALLINPUT) != WAIT_OBJECT_0 + count)
                 return false;
             MSG msg;
             while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
             {
                 DispatchMessage(&msg);
-                if (static_cast<LONG>(deadline - GetTickCount()) <= 0) return false;
+                if (TimedOut() || Cancelled()) return false;
             }
             return !failed;
         }
         bool Open(const ProxyInfo* route, int count, const char* host)
         {
-            if (!layers.Add(*this, route, count, SshSessionUse::Test) ||
+            if (Cancelled() || !layers.Add(*this, route, count, SshSessionUse::Test) ||
                 !Create(0, SOCK_STREAM, FD_READ | FD_WRITE | FD_CONNECT | FD_CLOSE))
                 return false;
             if (!Connect(host, 443) && WSAGetLastError() != WSAEWOULDBLOCK) return false;
@@ -68,7 +72,7 @@ namespace
         bool Read(std::vector<char>& buffered)
         {
             char data[16384];
-            while (buffered.size() < 128 * 1024 && static_cast<LONG>(deadline - GetTickCount()) > 0)
+            while (buffered.size() < 128 * 1024 && !TimedOut() && !Cancelled())
             {
                 int n = Receive(data, sizeof(data));
                 if (n > 0) { buffered.insert(buffered.end(), data, data + n); return true; }
@@ -129,12 +133,12 @@ namespace
                 if (!tunnel.Read(buffered)) return false;
             }
         }
-        bool SendGet(const char* host, const char* path)
+        bool SendGet(const char* host, const char* path, const char* accept = "application/json")
         {
             SecPkgContext_StreamSizes sizes;
             if (QueryContextAttributes(&context, SECPKG_ATTR_STREAM_SIZES, &sizes) != SEC_E_OK) return false;
             std::string request = std::string("GET ") + path + " HTTP/1.1\r\nHost: " + host +
-                "\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n\r\n";
+                "\r\nConnection: close\r\nAccept: " + accept + "\r\nAccept-Encoding: identity\r\n\r\n";
             if (request.size() > sizes.cbMaximumMessage) return false;
             std::vector<char> frame(sizes.cbHeader + request.size() + sizes.cbTrailer);
             char* body = frame.data() + sizes.cbHeader;
@@ -279,4 +283,123 @@ BOOL WINAPI QueryTimezoneHttps(const ProxyInfo* route, int count, DWORD source,
         }
     }
     return FALSE;
+}
+
+BOOL WINAPI MeasureProxyChainHttps(const ProxyInfo* route, int count, BOOL download, HANDLE cancel,
+    DWORD* elapsed, DWORD* bytes, BOOL* limited)
+{
+    if (!route || count < 1 || !elapsed || !bytes || !limited) return FALSE;
+    *elapsed = *bytes = 0;
+    *limited = FALSE;
+    const DWORD started = GetTickCount();
+    Tunnel tunnel(started + 10000, cancel);
+    TlsClient tls(tunnel);
+    const char* host = download ? "speed.cloudflare.com" : "connectivitycheck.gstatic.com";
+    const char* path = download ? "/__down?bytes=8388608" : "/generate_204";
+    if (!tunnel.Open(route, count, host) || !tls.Connect(host) || !tls.SendGet(host, path, "*/*"))
+        return FALSE;
+
+    std::string buffer;
+    bool eof = false;
+    size_t headerEnd;
+    while ((headerEnd = buffer.find("\r\n\r\n")) == std::string::npos)
+        if (buffer.size() > 16384 || eof || !tls.ReadRecord(buffer, eof))
+            return FALSE;
+    if (headerEnd > 16384 || buffer.size() < 13 ||
+        (buffer.compare(0, 9, "HTTP/1.1 ") && buffer.compare(0, 9, "HTTP/1.0 ")) ||
+        buffer.compare(9, 4, download ? "200 " : "204 ") || tunnel.Cancelled())
+        return FALSE;
+    if (!download)
+    {
+        *elapsed = max(1UL, GetTickCount() - started);
+        return TRUE;
+    }
+
+    const size_t unknown = std::string::npos;
+    size_t remaining = unknown;
+    bool chunked = false;
+    for (size_t pos = buffer.find("\r\n") + 2; pos < headerEnd;)
+    {
+        const size_t next = buffer.find("\r\n", pos);
+        const auto line = buffer.substr(pos, next - pos);
+        pos = next + 2;
+        if (!_strnicmp(line.c_str(), "Transfer-Encoding:", 18))
+        {
+            const size_t value = line.find_first_not_of(" \t", 18);
+            if (chunked || value == unknown || _stricmp(line.c_str() + value, "chunked")) return FALSE;
+            chunked = true;
+        }
+        else if (!_strnicmp(line.c_str(), "Content-Length:", 15))
+        {
+            const size_t value = line.find_first_not_of(" \t", 15);
+            if (remaining != unknown || value == unknown || line.size() - value > 10 ||
+                line.find_first_not_of("0123456789", value) != unknown) return FALSE;
+            const ULONGLONG length = _strtoui64(line.c_str() + value, NULL, 10);
+            remaining = length > 8388609 ? 8388609 : static_cast<size_t>(length);
+        }
+    }
+    if (chunked && remaining != unknown) return FALSE;
+    buffer.erase(0, headerEnd + 4);
+    const DWORD limit = 8 * 1024 * 1024;
+    DWORD received = 0, bodyStarted = 0;
+    bool chunkEnd = false, complete = false;
+    while (!tunnel.Cancelled())
+    {
+        if (chunked)
+        {
+            if (chunkEnd && buffer.size() >= 2)
+            {
+                if (buffer.compare(0, 2, "\r\n")) return FALSE;
+                buffer.erase(0, 2);
+                chunkEnd = false;
+                remaining = unknown;
+            }
+            if (remaining == unknown && !chunkEnd)
+            {
+                const size_t end = buffer.find("\r\n");
+                if (end != unknown)
+                {
+                    const auto line = buffer.substr(0, end);
+                    const auto ext = line.find(';');
+                    const auto digits = line.substr(0, ext);
+                    if (end > 1024 || digits.empty() || digits.size() > 8 ||
+                        digits.find_first_not_of("0123456789abcdefABCDEF") != unknown) return FALSE;
+                    remaining = strtoul(digits.c_str(), NULL, 16);
+                    buffer.erase(0, end + 2);
+                    if (remaining == 0) { complete = true; break; }
+                }
+                else if (buffer.size() > 1024) return FALSE;
+            }
+        }
+        if (!chunked || (remaining != unknown && !chunkEnd))
+        {
+            const size_t length = min(buffer.size(), min(remaining, (size_t)(limit - received)));
+            if (length)
+            {
+                if (!received) bodyStarted = GetTickCount();
+                received += static_cast<DWORD>(length);
+                buffer.erase(0, length);
+                if (remaining != unknown) remaining -= length;
+            }
+            if (received == limit || (!chunked && remaining == 0)) { complete = true; break; }
+            if (chunked && remaining == 0)
+            {
+                chunkEnd = true;
+                if (buffer.size() >= 2) continue;
+            }
+        }
+        if (eof)
+        {
+            complete = !chunked && remaining == unknown;
+            break;
+        }
+        if (!tls.ReadRecord(buffer, eof)) break;
+    }
+    const DWORD duration = received ? GetTickCount() - bodyStarted : 0;
+    if (tunnel.Cancelled() || !received ||
+        (!complete && (!tunnel.TimedOut() || received < 65536 || duration < 1000))) return FALSE;
+    *elapsed = max(1UL, duration);
+    *bytes = received;
+    *limited = !complete;
+    return TRUE;
 }

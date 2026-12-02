@@ -11,6 +11,8 @@ namespace
 	const UINT_PTR kTransientStatusTimer = 0x1008;
 	const UINT kSidebarStatusId = 0x1009;
 	const UINT_PTR kTrafficRateTimer = 0x100A;
+	const UINT kReplaceChainHopId = 0x100B;
+	const UINT kRetryChainId = 0x100C;
 
 	CString FormatTrafficRate(double bytesPerSecond)
 	{
@@ -112,6 +114,15 @@ BOOL CMainTab::CreateTabCtrl(CWnd* parent)
 	}
 	m_sidebarStatus.SetFont(&m_navigationFont, FALSE);
 	m_sidebarStatus.SetBackdropColor(UiTheme::SidebarBackground());
+	for (auto* action : {&m_replaceChainHop, &m_retryChain})
+	{
+		const bool replace = action == &m_replaceChainHop;
+		if (!action->Create(Localization::Get(replace ? L"profile.chain_replace_hop" : L"profile.chain_retry"),
+			WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, CRect(), this, replace ? kReplaceChainHopId : kRetryChainId))
+			return FALSE;
+		action->SetFont(&m_navigationFont, FALSE);
+		action->SetBackdropColor(UiTheme::SidebarBackground());
+	}
 	RefreshSidebarStatus();
 
 	CWnd* statusParent = GetTopLevelParent();
@@ -143,6 +154,8 @@ BEGIN_MESSAGE_MAP(CMainTab, CWnd)
 	ON_WM_LBUTTONDOWN()
 	ON_WM_MOUSEMOVE()
 	ON_WM_TIMER()
+	ON_BN_CLICKED(kReplaceChainHopId, OnReplaceChainHop)
+	ON_BN_CLICKED(kRetryChainId, OnRetryChain)
 	ON_MESSAGE(WM_MOUSELEAVE, OnMouseLeave)
 	ON_MESSAGE(WM_MAIN_TAB_FINALIZE_LAYOUT, OnFinalizeLayout)
 END_MESSAGE_MAP()
@@ -305,13 +318,23 @@ void CMainTab::PositionWnd()
 	if (m_sidebarStatus.GetSafeHwnd())
 	{
 		const int sidebarMargin = UiTheme::ScaleForWindow(m_hWnd, 10);
+		const bool canRecover = m_sidebarChainHealth == CPage1::ChainHealth::Unavailable;
+		const int buttonHeight = UiTheme::ScaleForWindow(m_hWnd, 25);
+		const int buttonGap = UiTheme::ScaleForWindow(m_hWnd, 4);
+		const int sidebarWidth = NavigationWidth() - sidebarMargin * 2;
+		const int statusBottom = content.bottom - (canRecover ? 2 * (buttonHeight + buttonGap) : 0);
 		const int sidebarStatusHeight = UiTheme::ScaleForWindow(m_hWnd,
-			m_proxyRunning ? 112 : 56);
+			m_sidebarChainHealth != CPage1::ChainHealth::Ready ? 66 : m_proxyRunning ? 112 : 56);
 		m_sidebarStatus.MoveWindow(
 			sidebarMargin,
-			content.bottom - sidebarStatusHeight,
-			NavigationWidth() - sidebarMargin * 2,
+			statusBottom - sidebarStatusHeight,
+			sidebarWidth,
 			sidebarStatusHeight);
+		if (canRecover)
+		{
+			m_replaceChainHop.MoveWindow(sidebarMargin, statusBottom + buttonGap, sidebarWidth, buttonHeight);
+			m_retryChain.MoveWindow(sidebarMargin, statusBottom + 2 * buttonGap + buttonHeight, sidebarWidth, buttonHeight);
+		}
 	}
 
 	if (m_transientStatus.GetSafeHwnd())
@@ -425,16 +448,41 @@ void CMainTab::HideTransientStatus()
 void CMainTab::RefreshSidebarStatus()
 {
 	if (!m_sidebarStatus.GetSafeHwnd() || !m_page1.GetSafeHwnd()) return;
+	CString failure;
+	const auto health = m_page1.GetRunningChainHealth(&failure);
+	const bool unavailable = health == CPage1::ChainHealth::Unavailable;
+	const bool recovering = health == CPage1::ChainHealth::Recovering;
 	const CString profile = m_proxyRunning ? m_runningProfileName : m_page1.GetSelectedProfileName();
-	const CString status = Localization::Get(m_proxyRunning ? L"status.proxy_running" : L"status.proxy_stopped");
+	const CString status = Localization::Get(unavailable ? L"profile.chain_unavailable" :
+		recovering ? L"profile.chain_recovering" : m_proxyRunning ? L"status.proxy_running" : L"status.proxy_stopped");
 	const CString display = profile.IsEmpty() ? Localization::Get(L"launch.profile_none") : profile;
-	m_sidebarStatus.SetTwoLineStatus(status, display,
+	m_sidebarStatus.SetTwoLineStatus(status, failure.IsEmpty() ? display : failure,
+		unavailable ? CStatusLabel::TONE_DANGER : recovering ? CStatusLabel::TONE_WARNING :
 		m_proxyRunning ? CStatusLabel::TONE_SUCCESS : CStatusLabel::TONE_NEUTRAL, !m_proxyRunning);
 	CString detail = status + L"\r\n" + (profile.IsEmpty() ? display :
 		Localization::Format(m_proxyRunning ? L"launch.profile_running" : L"launch.profile_selected", static_cast<LPCTSTR>(profile)));
+	if (!failure.IsEmpty())
+		detail += L"\r\n" + failure;
 	if (!m_proxyRunning && m_page1.HasUnsavedProfileChanges())
 		detail += L"\r\n" + Localization::Get(L"launch.confirm_draft");
 	m_sidebarStatus.SetDetailText(detail);
+	if (health != m_sidebarChainHealth)
+	{
+		m_sidebarChainHealth = health;
+		PositionWnd();
+		m_replaceChainHop.ShowWindow(unavailable ? SW_SHOWNA : SW_HIDE);
+		m_retryChain.ShowWindow(unavailable ? SW_SHOWNA : SW_HIDE);
+	}
+}
+
+void CMainTab::OnReplaceChainHop()
+{
+	m_page1.ReplaceUnavailableChainHop();
+}
+
+void CMainTab::OnRetryChain()
+{
+	m_page1.RetryRunningChain();
 }
 
 void CMainTab::SetRunningProfile(LPCTSTR profileName, BOOL running)
@@ -516,7 +564,8 @@ void CMainTab::UpdateTrafficRates(BOOL reset)
 	m_lastDownloadRate = downloadRate;
 	if (uploadRate >= 1.0 || downloadRate >= 1.0)
 		m_page1.ReportProxyRuntimeTrafficFlow();
-	m_sidebarStatus.SetTrafficRates(FormatTrafficRate(uploadRate), FormatTrafficRate(downloadRate));
+	if (m_sidebarChainHealth == CPage1::ChainHealth::Ready)
+		m_sidebarStatus.SetTrafficRates(FormatTrafficRate(uploadRate), FormatTrafficRate(downloadRate));
 }
 
 void CMainTab::OnLButtonDown(UINT flags, CPoint point)

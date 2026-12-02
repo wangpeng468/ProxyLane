@@ -10,11 +10,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace Vmess
 {
+
+struct ChainSubscriptionSnapshot;
 
 struct SubscriptionNode
 {
@@ -71,6 +74,10 @@ bool LoadCachedSubscriptionNodes(
     const std::wstring& cachePath,
     std::vector<SubscriptionNode>& outNodes,
     std::string& outError);
+
+std::shared_ptr<const ChainSubscriptionSnapshot> SnapshotChainSubscription(
+    const std::wstring& cachePath, const std::wstring& runtimeDir,
+    std::vector<SubscriptionNode>& nodes);
 
 // Direct WinINet fetch (User-Agent: clash-verge/v2, 20s timeout, 5 MB limit).
 bool FetchSubscriptionUrl(

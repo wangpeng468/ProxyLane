@@ -280,7 +280,11 @@ DWORD WINAPI CPRCPipeServer::_mainThread()
 			bInit = TRUE;
 		}
 
-		BOOL fConnected = ConnectNamedPipe(m_hPipeServer, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED); 
+		// Shutdown's wake-up client can miss the listener between instances.
+		// Once this instance exists, either observe the stop or let that client wake it.
+		BOOL fConnected = FALSE;
+		if (!m_bExitThread)
+			fConnected = ConnectNamedPipe(m_hPipeServer, NULL) || GetLastError() == ERROR_PIPE_CONNECTED;
 
 		if(m_bExitThread)
 		{

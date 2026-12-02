@@ -9,6 +9,7 @@ struct ActiveAdapter
 {
     CString id;
     CString name;
+    CString outboundInterface;
 };
 
 // False denotes an unavailable snapshot. An empty ID after success means clear.

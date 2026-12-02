@@ -59,9 +59,14 @@ namespace TimezoneProbe
                 else
                     return {};
 
+                response.result.publicAddress = CString(address.c_str());
                 auto country = json.find(source == 0 ? "country_code" : "country");
                 if (country != json.end() && country->is_string())
-                    response.result.language = CountryLanguage(country->get<std::string>());
+                {
+                    const auto code = country->get<std::string>();
+                    response.result.language = CountryLanguage(code);
+                    if (response.result.language) response.result.country = CString(code.c_str());
+                }
                 auto timezone = json.find("timezone");
                 if (source == 0 && timezone != json.end())
                 {
@@ -74,9 +79,8 @@ namespace TimezoneProbe
                 else if (timezone != json.end())
                     response.result.iana = IanaName(*timezone);
                 CString key;
-                if (!response.result.iana.IsEmpty() &&
-                    !TimezoneCatalog::LoadIana(CStringA(response.result.iana), response.result.zone, key))
-                    response.result.iana.Empty();
+                if (!response.result.iana.IsEmpty())
+                    TimezoneCatalog::LoadIana(CStringA(response.result.iana), response.result.zone, key);
             }
             catch (const nlohmann::json::exception&) { return {}; }
             return response;
@@ -84,7 +88,7 @@ namespace TimezoneProbe
     }
 
     Result QueryViaProxy(const ProxyInfo& proxy, const std::vector<ProxyInfo>* chain,
-        bool wantZone, bool wantLanguage)
+        bool wantZone, bool wantLanguage, bool wantExit)
     {
         const DWORD started = GetTickCount();
         const bool chained = chain && !chain->empty();
@@ -100,11 +104,14 @@ namespace TimezoneProbe
             if (!QueryTimezoneHttps(route, hops, source, min(4000UL, 8000UL - elapsed),
                 body, sizeof(body), &length)) continue;
             sources[source] = ParseResponse(body, length, source);
-            if ((!wantZone || sources[source].result.zone.enabled) &&
+            if (wantExit && !sources[source].ip.empty() && !sources[source].result.iana.IsEmpty() &&
+                !sources[source].result.country.IsEmpty()) return sources[source].result;
+            if (!wantExit && (!wantZone || sources[source].result.zone.enabled) &&
                 (!wantLanguage || sources[source].result.language)) break;
         }
         const auto& primary = sources[0];
         const auto& fallback = sources[1];
+        if (wantExit) return !primary.ip.empty() ? primary.result : fallback.result;
         const auto& zoned = primary.result.zone.enabled ? primary : fallback;
         const auto& other = &zoned == &primary ? fallback : primary;
         Result result = zoned.result;

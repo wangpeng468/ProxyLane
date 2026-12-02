@@ -17,6 +17,7 @@ struct Adapter
     std::wstring name;
     std::wstring description;
     std::string id;
+    bool tunnel = false;
 };
 
 struct Route
@@ -72,6 +73,26 @@ inline const Adapter* Find(const std::vector<Adapter>& adapters, const std::vect
         if (lower && upper) return &adapter;
     }
     return nullptr;
+}
+
+inline const Adapter* FindDefaultOutbound(const std::vector<Adapter>& adapters, const std::vector<Route>& routes)
+{
+    const Adapter* best = nullptr;
+    uint32_t metric = UINT32_MAX;
+    for (const auto& adapter : adapters)
+    {
+        if (!adapter.index || !adapter.online || adapter.loopback || adapter.tunnel || adapter.fakeAddress ||
+            adapter.name.empty() || HasTunName(adapter.name) || HasTunName(adapter.description))
+            continue;
+        for (const auto& route : routes)
+            if (route.index == adapter.index && !route.address && !route.mask &&
+                (!best || route.metric < metric || (route.metric == metric && adapter.index < best->index)))
+            {
+                best = &adapter;
+                metric = route.metric;
+            }
+    }
+    return best;
 }
 
 enum class Action { None, Pause, Recover };

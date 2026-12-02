@@ -51,6 +51,7 @@
     <ClCompile Include="AsyncSnapshotTests.cpp" />
     <ClCompile Include="ProcessRegistryTests.cpp" />
     <ClCompile Include="BrowserLaunchWatchTests.cpp" />
+    <ClCompile Include="ProcessTreeProjectionTests.cpp" />
     <ClCompile Include="UdpBlockLogLimiterTests.cpp" />
     <ClCompile Include="UdpBlockLogProbe.cpp" />
     <ClCompile Include="ExitProcessCleanupTests.cpp" />
@@ -70,6 +71,23 @@
 	<ClCompile Include="DnsQueryPolicyTests.cpp"><PreprocessorDefinitions>main=DnsQueryPolicyTestsMain;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
 	<ClCompile Include="DeferredMitigationPolicyTests.cpp"><PreprocessorDefinitions>main=DeferredMitigationPolicyTestsMain;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
     <ClCompile Include="..\src\ProxyLaneHook\Socks5UdpCodec.cpp" />
+    <ClCompile Include="VmessCoreTests.cpp" />
+    <ClCompile Include="ProxyBadgeGeometryTests.cpp" />
+    <ClCompile Include="TimezonePayloadTests.cpp" />
+    <ClCompile Include="TunConflictTests.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\VmessConfig.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\CoreCrypto.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\CoreSidecar.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\MihomoApi.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\SubscriptionStore.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\SessionEndpointStore.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\CoreManager.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\LatencyProbe.cpp" />
+    <ClCompile Include="..\third_party\libyaml\src\api.c"><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\third_party\libyaml\include;$(ProjectDir)..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\third_party\libyaml\src\loader.c"><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\third_party\libyaml\include;$(ProjectDir)..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\third_party\libyaml\src\parser.c"><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\third_party\libyaml\include;$(ProjectDir)..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\third_party\libyaml\src\reader.c"><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\third_party\libyaml\include;$(ProjectDir)..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
+    <ClCompile Include="..\third_party\libyaml\src\scanner.c"><PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\third_party\libyaml\include;$(ProjectDir)..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>TurnOffAllWarnings</WarningLevel></ClCompile>
   </ItemGroup>
   <Import Project="..\third_party\detours\Detours.props" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

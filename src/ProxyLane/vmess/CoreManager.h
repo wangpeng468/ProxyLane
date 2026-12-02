@@ -33,13 +33,16 @@ struct CoreTarget
     enum class Kind
     {
         Vmess = 0,
-        Subscription
+        Subscription,
+        Chain
     };
 
     Kind kind = Kind::Vmess;
     VmessNode vmessNode;
     std::string subscriptionCachePathUtf8;
     std::string subscriptionNodeName;
+    std::vector<MihomoChainHop> chain;
+    std::string chainIdentity;
     bool forceReload = false;
     bool recoverConnections = false;
 
@@ -100,6 +103,7 @@ public:
     virtual bool WaitReady(uint16_t socksPort, uint16_t apiPort, const std::string& apiSecret, DWORD timeoutMs) = 0;
     virtual bool ReloadConfig(uint16_t apiPort, const std::string& apiSecret, const std::string& configPayload, std::string& outError) = 0;
     virtual bool SelectProxy(uint16_t apiPort, const std::string& apiSecret, const std::string& groupName, const std::string& proxyName, std::string& outError) = 0;
+    virtual bool CheckSingleSelection(uint16_t, const std::string&, const std::string&, const std::string&) { return false; }
     virtual bool CloseAllConnections(uint16_t apiPort, const std::string& apiSecret, std::string& outError) = 0;
     virtual void Stop() = 0;
     virtual bool IsRunning() const = 0;
@@ -165,6 +169,7 @@ public:
 
     // Configures whether auto-recovery on startup is enabled.
     void SetAutoRecoverOnStartup(bool enabled);
+    void RenameProfile(const std::string& oldName, const std::string& newName);
 
     CoreStatusSnapshot GetSnapshot() const;
     bool IsReady() const;
@@ -189,10 +194,12 @@ private:
             TASK_START_OR_SWITCH,
             TASK_STOP,
             TASK_SHUTDOWN,
-            TASK_PROCESS_EXITED
+            TASK_PROCESS_EXITED,
+            TASK_RENAME_PROFILE
         };
         Kind kind = TASK_STOP;
         std::string profileName;
+        std::string renamedProfile;
         CoreTarget target;
         uint64_t exitedGeneration = 0;
         std::shared_ptr<std::promise<OperationResult>> promise;
@@ -221,6 +228,9 @@ private:
         std::string& outCoreLog,
         std::string& outErrorCode,
         std::string& outErrorDetail);
+    bool VerifyChain(uint16_t apiPort, const std::string& apiSecret, const CoreTarget& target);
+    void RestoreCoreAfterChainFailure(const CoreTarget& previous, const SessionEndpoint& endpoint,
+        uint16_t apiPort, const std::string& apiSecret);
 
     void CleanupRuntimeArtifacts();
 
@@ -235,6 +245,7 @@ private:
     CoreManagerOptions m_options;
     std::unique_ptr<ICoreBackend> m_backend;
     SessionEndpointStore m_store;
+    std::mutex m_persistMutex;
 
     // Wait-object context allocated per registration so callback never touches freed memory.
     struct WaitContext

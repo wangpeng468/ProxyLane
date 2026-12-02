@@ -378,6 +378,33 @@ bool LoadCachedSubscriptionNodes(
     return ParseSubscriptionNodesYaml(yamlContent, outNodes, outError);
 }
 
+ChainSubscriptionSnapshot::~ChainSubscriptionSnapshot()
+{
+    if (!file.empty())
+        DeleteFileW(file.c_str());
+}
+
+std::shared_ptr<const ChainSubscriptionSnapshot> SnapshotChainSubscription(
+    const std::wstring& cachePath, const std::wstring& runtimeDir,
+    std::vector<SubscriptionNode>& nodes)
+{
+    std::string bytes, error;
+    if (!ReadFileLimited(cachePath, kMaxSubscriptionBytes, bytes) ||
+        !ParseSubscriptionNodesYaml(bytes, nodes, error) || !EnsureDirectoryTree(runtimeDir))
+        return {};
+    const auto snapshot = std::make_shared<ChainSubscriptionSnapshot>();
+    if (!ComputeBufferSha256Hex(bytes.data(), bytes.size(), snapshot->digest))
+        return {};
+    wchar_t path[MAX_PATH] = {};
+    if (!GetTempFileNameW(runtimeDir.c_str(), L"plc", 0, path))
+        return {};
+    snapshot->file = path;
+    snapshot->path = WideToUtf8(snapshot->file);
+    if (snapshot->path.empty() || !WriteBytesToFile(snapshot->file, bytes))
+        return {};
+    return snapshot;
+}
+
 bool FetchSubscriptionUrl(
     const std::string& urlUtf8,
     std::string& outBody,

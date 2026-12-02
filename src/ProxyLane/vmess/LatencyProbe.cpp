@@ -392,6 +392,17 @@ void FailAllRemaining(
     }
 }
 
+void CleanProbeFiles(const std::wstring& path, bool privateHome)
+{
+    RemoveFileIfExists(path);
+    if (privateHome)
+    {
+        const std::wstring home = path + L".d";
+        RemoveFileIfExists(home + L"\\cache.db");
+        RemoveDirectoryW(home.c_str());
+    }
+}
+
 bool LaunchEphemeralProbeCore(
     const std::wstring& coreExePath,
     const std::wstring& runtimeDir,
@@ -401,7 +412,8 @@ bool LaunchEphemeralProbeCore(
     const std::atomic<bool>& cancelled,
     const std::function<void(HANDLE)>& setHandle,
     CoreSidecar& outSidecar,
-    std::wstring& outProbePath)
+    std::wstring& outProbePath,
+    const std::function<bool()>& verifyRoute = {})
 {
     std::string verifyErr;
     if (!VerifyCoreBinary(coreExePath, std::string(), verifyErr))
@@ -413,11 +425,19 @@ bool LaunchEphemeralProbeCore(
 
     outProbePath = MakeUniqueProbePath(dir);
     if (!WriteProbeFile(outProbePath, configText))
-        return false;
-
-    if (!outSidecar.Start(coreExePath, dir, outProbePath))
     {
         RemoveFileIfExists(outProbePath);
+        outProbePath.clear();
+        return false;
+    }
+
+    // A chain probe can run beside the production core. Give each core its own
+    // cache.db while allowing the probe to read the verified provider snapshots.
+    const std::wstring home = verifyRoute ? outProbePath + L".d" : dir;
+    if ((verifyRoute && !CreateDirectoryW(home.c_str(), NULL)) ||
+        !outSidecar.Start(coreExePath, home, outProbePath, verifyRoute ? dir : L""))
+    {
+        CleanProbeFiles(outProbePath, bool(verifyRoute));
         outProbePath.clear();
         return false;
     }
@@ -430,7 +450,7 @@ bool LaunchEphemeralProbeCore(
     {
         if (WaitForSingleObject(outSidecar.ProcessHandle(), 0) == WAIT_OBJECT_0)
             break;
-        if (MihomoApi::CheckVersion(apiPort, apiSecret, 400))
+        if (MihomoApi::CheckVersion(apiPort, apiSecret, 400) && (!verifyRoute || verifyRoute()))
         {
             apiReady = true;
             break;
@@ -442,7 +462,7 @@ bool LaunchEphemeralProbeCore(
     {
         setHandle(NULL);
         outSidecar.Stop();
-        RemoveFileIfExists(outProbePath);
+        CleanProbeFiles(outProbePath, bool(verifyRoute));
         outProbePath.clear();
         return false;
     }
@@ -467,10 +487,68 @@ void LatencyProbeSession::TerminateEphemeralProcess()
 void LatencyProbeSession::CancelAndJoin()
 {
     m_cancelled.store(true);
+    if (m_chainCancel) SetEvent(m_chainCancel);
     TerminateEphemeralProcess();
     if (m_worker.joinable())
         m_worker.join();
     SetEphemeralProcess(NULL);
+    if (m_chainCancel)
+    {
+        CloseHandle(m_chainCancel);
+        m_chainCancel = NULL;
+    }
+}
+
+void LatencyProbeSession::StartChainProbe(const std::wstring& coreExePath, const std::wstring& runtimeDir,
+    std::vector<ChainProbeRequest> requests,
+    std::function<void(const std::string&, ChainProbeMeasurement)> onItem,
+    CompletionCallback onCompleted)
+{
+    CancelAndJoin();
+    m_cancelled.store(false);
+    m_chainCancel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    m_worker = std::thread([this, coreExePath, runtimeDir, requests = std::move(requests), onItem, onCompleted]() {
+        for (const auto& request : requests)
+        {
+            if (m_cancelled.load()) break;
+            ChainProbeMeasurement result;
+            if (m_chainCancel && request.measure)
+            {
+                if (request.managed.empty())
+                    result = request.measure({}, m_chainCancel);
+                else
+                {
+                    SessionEndpoint endpoint;
+                    const uint16_t port = GetFreeLocalPort();
+                    const uint16_t apiPort = GetFreeLocalPort();
+                    std::string secret, config;
+                    ValidationError error;
+                    CoreSidecar sidecar;
+                    std::wstring path;
+                    const auto verifyRoute = [&]() {
+                        for (size_t i = 0; i < request.managed.size(); ++i)
+                            if (m_cancelled.load() || !MihomoApi::CheckSingleSelection(apiPort, secret,
+                                ChainPolicyName(i), ChainMemberName(request.managed[i], i), 400)) return false;
+                        return true;
+                    };
+                    if (port && apiPort && port != apiPort && SessionEndpointStore::GenerateFreshEndpoint(port, endpoint) &&
+                        GenerateRandomHex(16, secret) &&
+                        BuildMihomoChainConfig(request.managed, port, endpoint.user, endpoint.pass, apiPort, secret, config, error, true) &&
+                        LaunchEphemeralProbeCore(coreExePath, runtimeDir, config, apiPort, secret, m_cancelled,
+                            [this](HANDLE process) { SetEphemeralProcess(process); }, sidecar, path, verifyRoute))
+                    {
+                        if (!m_cancelled.load())
+                            result = request.measure(endpoint, m_chainCancel);
+                        SetEphemeralProcess(NULL);
+                        sidecar.Stop();
+                        CleanProbeFiles(path, true);
+                    }
+                }
+            }
+            if (!m_cancelled.load() && onItem) onItem(request.name, result);
+        }
+        if (!m_cancelled.load() && onCompleted) onCompleted();
+    });
 }
 
 void LatencyProbeSession::StartSubscriptionProbe(

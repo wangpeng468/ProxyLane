@@ -100,6 +100,35 @@ static BOOL ReadOptionValue(
 	return TRUE;
 }
 
+bool LaunchProxyTarget::IsValid() const
+{
+	if (profileId.GetLength() != 32 || subscriptionId.GetLength() > 64 ||
+		subscriptionId.IsEmpty() != node.IsEmpty() || node.GetLength() > 32767)
+		return false;
+	for (int i = 0; i < profileId.GetLength(); ++i)
+		if (!((profileId[i] >= L'0' && profileId[i] <= L'9') ||
+			(profileId[i] >= L'a' && profileId[i] <= L'f'))) return false;
+	for (int i = 0; i < subscriptionId.GetLength(); ++i)
+	{
+		const wchar_t c = subscriptionId[i];
+		if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') ||
+			(c >= L'A' && c <= L'Z') || c == L'-' || c == L'_')) return false;
+	}
+	return true;
+}
+
+CString AutomationCommandKey(const AutomationOptions& options)
+{
+	if (options.proxyMode == LaunchProxyMode::Unified) return L"ProxyLane\nUnified";
+	if (options.proxyMode == LaunchProxyMode::Fixed)
+		return L"ProxyLane\nFixed:" + options.proxyTarget.profileId + L":" +
+			options.proxyTarget.subscriptionId + L":" + options.proxyTarget.node;
+	CString name(options.profileName);
+	name.Trim();
+	name.MakeLower();
+	return name;
+}
+
 BOOL ParseAutomationOptions(
 	LPCWSTR commandLine,
 	AutomationOptions& options,
@@ -122,7 +151,9 @@ BOOL ParseAutomationOptions(
 		if (argument == _T("--")) break;
 		// Values are opaque; an application's argument may itself be "--help".
 		if (argument == L"--profile" || argument == L"--run" || argument == L"--arguments" ||
-			argument == L"--working-directory" || argument == L"--app-name" || argument == L"--show-window" || argument == L"--shell-pipe" || argument == L"--bootstrap-event") { ++i; continue; }
+			argument == L"--working-directory" || argument == L"--app-name" || argument == L"--show-window" || argument == L"--shell-pipe" || argument == L"--bootstrap-event" ||
+			argument == L"--fixed-profile" || argument == L"--subscription-id" || argument == L"--subscription-node" ||
+			argument == L"--record-recent") { ++i; continue; }
 		if (argument.CompareNoCase(_T("/?")) == 0 ||
 			argument.CompareNoCase(_T("-?")) == 0 ||
 			argument.CompareNoCase(_T("--help")) == 0)
@@ -180,6 +211,38 @@ BOOL ParseAutomationOptions(
 				return FALSE;
 			}
 			seenProfile = TRUE;
+		}
+		else if (argument == L"--follow-proxy" || argument == L"--fixed-profile")
+		{
+			if (options.proxyMode != LaunchProxyMode::Named ||
+				(argument == L"--fixed-profile" &&
+					!ReadOptionValue(i, argc, argv, options.proxyTarget.profileId, errorMessage, argument)))
+			{
+				if (errorMessage.IsEmpty()) errorMessage = L"Multiple proxy modes";
+				LocalFree(argv);
+				return FALSE;
+			}
+			options.proxyMode = argument == L"--follow-proxy" ? LaunchProxyMode::Unified : LaunchProxyMode::Fixed;
+		}
+		else if (argument == L"--subscription-id" || argument == L"--subscription-node")
+		{
+			CString& value = argument == L"--subscription-id" ? options.proxyTarget.subscriptionId : options.proxyTarget.node;
+			if (!value.IsEmpty() || !ReadOptionValue(i, argc, argv, value, errorMessage, argument))
+			{
+				if (errorMessage.IsEmpty()) errorMessage = L"Duplicate option: " + argument;
+				LocalFree(argv);
+				return FALSE;
+			}
+		}
+		else if (argument == L"--record-recent")
+		{
+			if (!options.recentProfileId.IsEmpty() ||
+				!ReadOptionValue(i, argc, argv, options.recentProfileId, errorMessage, argument))
+			{
+				if (errorMessage.IsEmpty()) errorMessage = L"Duplicate option: " + argument;
+				LocalFree(argv);
+				return FALSE;
+			}
 		}
 		else if (argument.CompareNoCase(_T("--run")) == 0)
 		{
@@ -266,9 +329,15 @@ BOOL ParseAutomationOptions(
 		return FALSE;
 	}
 
-	if (!seenProfile || !seenRun)
+	const bool fixed = options.proxyMode == LaunchProxyMode::Fixed;
+	if (!seenRun || seenProfile != (options.proxyMode == LaunchProxyMode::Named) ||
+		(fixed ? !options.proxyTarget.IsValid() :
+			!options.proxyTarget.subscriptionId.IsEmpty() || !options.proxyTarget.node.IsEmpty()) ||
+		(!options.recentProfileId.IsEmpty() &&
+			(!fixed || !LaunchProxyTarget{ options.recentProfileId }.IsValid())) ||
+		(options.proxyMode != LaunchProxyMode::Named && (options.waitExit || !options.shellPipe.IsEmpty())))
 	{
-		errorMessage = _T("--auto requires --profile and --run");
+		errorMessage = L"--auto requires --run and one valid proxy selection";
 		return FALSE;
 	}
 
@@ -320,11 +389,26 @@ CString BuildAutomationCommandLine(
 	LPCTSTR bootstrapEventName)
 {
 	CString commandLine;
-	commandLine = _T("--auto --profile ");
-	commandLine += QuoteCommandLineArgument(options.profileName);
+	commandLine = L"--auto";
+	switch (options.proxyMode)
+	{
+	case LaunchProxyMode::Named:
+		commandLine += L" --profile " + QuoteCommandLineArgument(options.profileName);
+		break;
+	case LaunchProxyMode::Unified:
+		commandLine += L" --follow-proxy";
+		break;
+	case LaunchProxyMode::Fixed:
+		commandLine += L" --fixed-profile " + QuoteCommandLineArgument(options.proxyTarget.profileId);
+		if (!options.proxyTarget.node.IsEmpty())
+			commandLine += L" --subscription-id " + QuoteCommandLineArgument(options.proxyTarget.subscriptionId) +
+				L" --subscription-node " + QuoteCommandLineArgument(options.proxyTarget.node);
+		break;
+	}
 	commandLine += _T(" --run ");
 	commandLine += QuoteCommandLineArgument(options.targetPath);
 	if (!options.applicationName.IsEmpty()) commandLine += L" --app-name " + QuoteCommandLineArgument(options.applicationName);
+	if (!options.recentProfileId.IsEmpty()) commandLine += L" --record-recent " + QuoteCommandLineArgument(options.recentProfileId);
 	if (!options.workingDirectory.IsEmpty()) commandLine += L" --working-directory " + QuoteCommandLineArgument(options.workingDirectory);
 	if (options.elevated) commandLine += L" --elevated";
 	if (options.packaged) commandLine += L" --packaged";

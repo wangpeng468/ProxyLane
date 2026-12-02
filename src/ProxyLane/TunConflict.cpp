@@ -45,7 +45,7 @@ bool Read(ActiveAdapter& active)
             fake = FakeAddress(ip->Address);
         adapters.push_back({row->IfIndex, row->OperStatus == IfOperStatusUp, row->IfType == IF_TYPE_SOFTWARE_LOOPBACK,
             fake, row->FriendlyName ? row->FriendlyName : L"", row->Description ? row->Description : L"",
-            row->AdapterName ? row->AdapterName : ""});
+            row->AdapterName ? row->AdapterName : "", row->IfType == IF_TYPE_TUNNEL});
     }
 
     ULONG bytes = 0;
@@ -77,6 +77,8 @@ bool Read(ActiveAdapter& active)
         if (active.id.IsEmpty()) active.id.Format(L"#%lu", static_cast<unsigned long>(adapter->index));
         active.name = (adapter->name.empty() ? adapter->description : adapter->name).c_str();
         if (active.name.IsEmpty()) active.name = active.id;
+        if (const auto* outbound = FindDefaultOutbound(adapters, routes))
+            active.outboundInterface = outbound->name.c_str();
     }
     return true;
 }

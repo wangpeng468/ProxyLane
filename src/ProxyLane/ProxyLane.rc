@@ -283,7 +283,7 @@ BEGIN
     DEFPUSHBUTTON   "",IDOK,336,202,52,17
 END
 
-IDD_Page5 DIALOGEX 0, 0, 290, 230
+IDD_Page5 DIALOGEX 0, 0, 290, 256
 STYLE DS_SETFONT | WS_CHILD
 FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
@@ -293,12 +293,16 @@ BEGIN
     LTEXT           "ProxyLane",IDC_ABOUT_NAME,60,57,180,18,SS_NOPREFIX
     LTEXT           "",IDC_STATIC_ABOUT_VERSION,60,78,180,12
     LTEXT           "",IDC_STATIC_ABOUT_TAGLINE,18,105,220,12
-    GROUPBOX        "",IDC_STATIC_OPEN_SOURCE_GROUP,8,126,274,60
+    GROUPBOX        "",IDC_STATIC_OPEN_SOURCE_GROUP,8,126,274,86
     LTEXT           "",IDC_STATIC_PROJECT_LABEL,18,141,54,12
-    CONTROL         "<a href=""https://github.com/threatexpert/ProxyLane"">threatexpert/ProxyLane</a>",IDC_LINK_PROJECT,"SysLink",WS_TABSTOP,76,139,190,16
-    LTEXT           "Copyright (C) 2026 ProxyLane contributors",IDC_ABOUT_COPYRIGHT,18,168,244,12
-    LTEXT           "",IDC_STATIC_LANGUAGE_LABEL,8,202,128,12
-    COMBOBOX        IDC_COMBO_LANGUAGE,140,198,142,60,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "<a href=""https://github.com/wangpeng468/ProxyLane"">wangpeng468/ProxyLane</a>",IDC_LINK_PROJECT,"SysLink",WS_TABSTOP,76,139,190,16
+    LTEXT           "",IDC_STATIC_UPSTREAM_LABEL,18,157,54,12
+    CONTROL         "<a href=""https://github.com/threatexpert/ProxyLane"">threatexpert/ProxyLane</a>",IDC_LINK_UPSTREAM,"SysLink",WS_TABSTOP,76,155,190,16
+    LTEXT           "",IDC_STATIC_FORK_AUTHOR_LABEL,18,173,54,12
+    LTEXT           "mofan",IDC_STATIC_FORK_AUTHOR,76,173,190,12
+    LTEXT           "Copyright (C) 2026 ProxyLane contributors",IDC_ABOUT_COPYRIGHT,18,194,244,12
+    LTEXT           "",IDC_STATIC_LANGUAGE_LABEL,8,228,128,12
+    COMBOBOX        IDC_COMBO_LANGUAGE,140,224,142,60,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 END
 
 /////////////////////////////////////////////////////////////////////////////
@@ -307,8 +311,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,5,2,0
- PRODUCTVERSION 1,5,2,0
+ FILEVERSION 1,5,3,0
+ PRODUCTVERSION 1,5,3,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -324,11 +328,11 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "FileDescription", "ProxyLane"
-            VALUE "FileVersion", "1.5.2.0"
+            VALUE "FileVersion", "1.5.3.0"
             VALUE "InternalName", "ProxyLane"
             VALUE "LegalCopyright", "Copyright (C) 2026 ProxyLane contributors"
             VALUE "ProductName", "ProxyLane"
-            VALUE "ProductVersion", "1.5.2.0"
+            VALUE "ProductVersion", "1.5.3.0"
         END
     END
     BLOCK "VarFileInfo"

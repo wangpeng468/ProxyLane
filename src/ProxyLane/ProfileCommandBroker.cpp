@@ -12,6 +12,7 @@ namespace
 	const DWORD kCommandVersion = 3;
 	const DWORD kWaitCommandVersion = 4;
 	const DWORD kShellCommandVersion = 5;
+	const DWORD kRouteCommandVersion = 6;
 	const DWORD kMaxCommandBytes = 60 * 1024;
 	const DWORD kMaxProfileChars = 255;
 	const DWORD kMaxTargetChars = 32767;
@@ -146,14 +147,23 @@ namespace
 		}
 	}
 
-		BOOL BuildProfileObjectNames(
+	CString NormalizeCommandKey(LPCTSTR name)
+	{
+		CString key(name ? name : L"");
+		if (key.Left(10) != L"ProxyLane\n")
+		{
+			key.Trim();
+			key.MakeLower();
+		}
+		return key;
+	}
+
+	BOOL BuildProfileObjectNames(
 		LPCTSTR profileName,
 		CString& pipeName,
 		CString& mutexName)
 	{
-		CString normalized(profileName ? profileName : _T(""));
-		normalized.Trim();
-		normalized.MakeLower();
+		const CString normalized = NormalizeCommandKey(profileName);
 		if (normalized.IsEmpty())
 			return FALSE;
 
@@ -280,6 +290,7 @@ namespace
 			!options.applicationName.IsEmpty() || !options.initialArguments.IsEmpty() || !options.workingDirectory.IsEmpty();
 		header.version = options.waitExit ? kWaitCommandVersion : (extended ? kCommandVersion : 1);
 		if (options.literalArguments || options.showWindow != -1) header.version = kShellCommandVersion;
+		if (options.proxyMode != LaunchProxyMode::Named) header.version = kRouteCommandVersion;
 		header.argumentCount = static_cast<DWORD>(options.targetArguments.size());
 		bytes.resize(sizeof(header));
 		if (!AppendString(bytes, options.profileName, kMaxProfileChars) ||
@@ -301,9 +312,17 @@ namespace
 				(options.packaged ? LaunchPackaged : 0) | (options.shortcut ? LaunchFromShortcut : 0);
 			AppendDword(bytes, flags);
 		}
-		if (header.version == kShellCommandVersion) {
+		if (header.version >= kShellCommandVersion) {
 			AppendDword(bytes, (options.waitExit ? 1 : 0) | (options.literalArguments ? 2 : 0));
 			AppendDword(bytes, static_cast<DWORD>(options.showWindow));
+		}
+		if (header.version == kRouteCommandVersion)
+		{
+			AppendDword(bytes, static_cast<DWORD>(options.proxyMode));
+			if (!AppendString(bytes, options.proxyTarget.profileId, 32) ||
+				!AppendString(bytes, options.proxyTarget.subscriptionId, 64) ||
+				!AppendString(bytes, options.proxyTarget.node, kMaxTargetChars) ||
+				!AppendString(bytes, options.recentProfileId, 32)) return FALSE;
 		}
 		header.totalBytes = static_cast<DWORD>(bytes.size());
 		header.profileChars = static_cast<DWORD>(options.profileName.GetLength());
@@ -321,7 +340,7 @@ namespace
 			return FALSE;
 		CommandHeader header;
 		memcpy(&header, bytes, sizeof(header));
-		if (header.magic != kCommandMagic || (header.version != 1 && header.version != kCommandVersion && header.version != kWaitCommandVersion && header.version != kShellCommandVersion) ||
+		if (header.magic != kCommandMagic || (header.version != 1 && (header.version < kCommandVersion || header.version > kRouteCommandVersion)) ||
 			header.totalBytes != byteCount || byteCount > kMaxCommandBytes ||
 			header.argumentCount > kMaxArguments)
 		{
@@ -357,12 +376,29 @@ namespace
 			options.packaged = (flags & LaunchPackaged) != 0;
 			options.shortcut = (flags & LaunchFromShortcut) != 0;
 		}
-		if (header.version == kShellCommandVersion) {
+		if (header.version >= kShellCommandVersion) {
 			DWORD flags, show;
 			if (!ReadDword(cursor, end, flags) || (flags & ~3) || !ReadDword(cursor, end, show) || (show != MAXDWORD && show > 11)) return FALSE;
 			options.waitExit = (flags & 1) != 0;
 			options.literalArguments = (flags & 2) != 0;
 			options.showWindow = static_cast<int>(show);
+		}
+		if (header.version == kRouteCommandVersion)
+		{
+			DWORD mode;
+			if (!ReadDword(cursor, end, mode) ||
+				(mode != static_cast<DWORD>(LaunchProxyMode::Unified) && mode != static_cast<DWORD>(LaunchProxyMode::Fixed)) ||
+				options.waitExit || !options.profileName.IsEmpty() ||
+				!ReadString(cursor, end, options.proxyTarget.profileId, 32) ||
+				!ReadString(cursor, end, options.proxyTarget.subscriptionId, 64) ||
+				!ReadString(cursor, end, options.proxyTarget.node, kMaxTargetChars) ||
+				!ReadString(cursor, end, options.recentProfileId, 32)) return FALSE;
+			options.proxyMode = static_cast<LaunchProxyMode>(mode);
+			if (!options.recentProfileId.IsEmpty() && (options.proxyMode != LaunchProxyMode::Fixed ||
+				!LaunchProxyTarget{ options.recentProfileId }.IsValid())) return FALSE;
+			if (options.proxyMode == LaunchProxyMode::Fixed ? !options.proxyTarget.IsValid() :
+				!options.proxyTarget.profileId.IsEmpty() || !options.proxyTarget.subscriptionId.IsEmpty() ||
+				!options.proxyTarget.node.IsEmpty()) return FALSE;
 		}
 		options.enabled = TRUE;
 		return cursor == end;
@@ -486,7 +522,7 @@ ProfileCommandForwardResult CProfileCommandBroker::Forward(
 	exitCode = AUTOMATION_EXIT_COMMAND_FORWARD_FAILED;
 	CString pipeName;
 	CString mutexName;
-	if (!BuildProfileObjectNames(options.profileName, pipeName, mutexName))
+	if (!BuildProfileObjectNames(AutomationCommandKey(options), pipeName, mutexName))
 		return PROFILE_COMMAND_TRANSPORT_FAILED;
 
 	HANDLE pipeHandle = CreateFile(
@@ -539,7 +575,8 @@ ProfileCommandForwardResult CProfileCommandBroker::Forward(
 	}
 
 	WaitCommandResponse response = {};
-	const DWORD responseSize = options.waitExit || options.literalArguments || options.showWindow != -1 ? sizeof(response) : sizeof(response.header);
+	const DWORD responseSize = options.waitExit || options.literalArguments || options.showWindow != -1 ||
+		options.proxyMode != LaunchProxyMode::Named ? sizeof(response) : sizeof(response.header);
 	DWORD bytesRead = 0;
 	BOOL readResult = ReadFile(
 		pipeHandle, &response, responseSize, &bytesRead, NULL);
@@ -553,6 +590,12 @@ ProfileCommandForwardResult CProfileCommandBroker::Forward(
 	exitCode = response.header.exitCode;
 	process = response.process;
 	return PROFILE_COMMAND_HANDLED;
+}
+
+CString CProfileCommandBroker::RuntimeDirectoryKey(const AutomationOptions& options)
+{
+	CString pipe, mutex;
+	return BuildProfileObjectNames(AutomationCommandKey(options), pipe, mutex) ? pipe.Right(32) : CString();
 }
 
 BOOL CProfileCommandBroker::AcquireLaunchGate(LPCTSTR profileName)
@@ -590,8 +633,7 @@ void CProfileCommandBroker::ReleaseLaunchGate()
 
 BOOL CProfileCommandBroker::StartServer(LPCTSTR profileName, HWND notifyWindow)
 {
-	CString requested(profileName ? profileName : _T(""));
-	requested.Trim();
+	const CString requested = NormalizeCommandKey(profileName);
 	if (requested.IsEmpty() || !IsWindow(notifyWindow))
 		return FALSE;
 	if (IsServerActive(requested))
@@ -670,9 +712,7 @@ BOOL CProfileCommandBroker::IsServerActive(LPCTSTR profileName) const
 	}
 	if (!profileName || !profileName[0])
 		return TRUE;
-	CString requested(profileName);
-	requested.Trim();
-	return requested.CompareNoCase(m_profileName) == 0;
+	return NormalizeCommandKey(profileName) == m_profileName;
 }
 
 DWORD WINAPI CProfileCommandBroker::ServerThreadProc(LPVOID context)
@@ -777,7 +817,7 @@ BOOL CProfileCommandBroker::ProcessClient(HANDLE pipeHandle)
 	if (bytesRead >= sizeof(CommandHeader)) response.version = reinterpret_cast<const CommandHeader*>(&buffer[0])->version;
 	AutomationProcessIdentity process = {};
 	auto reply = [&]() -> BOOL {
-		if (response.version == kWaitCommandVersion || response.version == kShellCommandVersion) {
+		if (response.version == kWaitCommandVersion || response.version >= kShellCommandVersion) {
 			WaitCommandResponse extended = { response, process };
 			extended.header.size = sizeof(extended);
 			return WritePipeMessage(pipeHandle, m_stopEvent, &extended, sizeof(extended));
@@ -785,7 +825,7 @@ BOOL CProfileCommandBroker::ProcessClient(HANDLE pipeHandle)
 		return WritePipeMessage(pipeHandle, m_stopEvent, &response, sizeof(response));
 	};
 	if (!ParseCommand(&buffer[0], bytesRead, options) ||
-		options.profileName.CompareNoCase(m_profileName) != 0)
+		AutomationCommandKey(options) != m_profileName)
 	{
 		return reply();
 	}

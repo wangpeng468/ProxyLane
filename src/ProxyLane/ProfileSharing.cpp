@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "ExperienceDialog.h"
 #include "ProxyLane.h"
 #include "Page1.h"
 #include "MainTab.h"
@@ -136,11 +137,21 @@ void CPage1::OnProfileMenu()
     if (!menu.CreatePopupMenu()) return;
     menu.AppendMenu(MF_STRING | (m_bIsTesting ? MF_GRAYED : 0), 0x2401, Localization::Get(L"profile.new"));
     menu.AppendMenu(MF_STRING | (m_bIsTesting ? MF_GRAYED : 0), 0x240B, Localization::Get(L"profile.new_chain"));
+    menu.AppendMenu(MF_STRING, 0x2431, Localization::Get(L"profile.chain_new_group"));
+    if (m_chainMode)
+    {
+        menu.AppendMenu(MF_STRING, 0x2432, Localization::Get(L"profile.chain_rename_group"));
+        menu.AppendMenu(MF_STRING, CopyChainCommandId, Localization::Get(L"profile.chain_copy"));
+        menu.AppendMenu(MF_STRING, 0x2434, Localization::Get(L"profile.chain_move"));
+        menu.AppendMenu(MF_STRING, 0x2435, Localization::Get(L"profile.chain_all_profiles"));
+    }
     menu.AppendMenu(MF_SEPARATOR);
     menu.AppendMenu(MF_STRING, IDC_BUTTON_COPY_PROFILE, Localization::Get(_T("share.copy")));
     menu.AppendMenu(MF_STRING | (m_bIsTesting ? MF_GRAYED : 0), IDC_BUTTON_PASTE_PROFILE,
         Localization::Get(_T("share.paste")));
     menu.AppendMenu(MF_SEPARATOR);
+    menu.AppendMenu(MF_STRING | (m_loadedProfileName.IsEmpty() || m_bIsTesting ||
+        m_subRefreshQuery.HasPendingResult() ? MF_GRAYED : 0), 0x2436, Localization::Get(L"profile.rename"));
     menu.AppendMenu(MF_STRING, CPage1::RenameCustomGroupId,
         Localization::Get(_T("profile.rename_custom_group")));
     menu.AppendMenu(MF_STRING | (m_cfgls.GetCurSel() == CB_ERR ? MF_GRAYED : 0),
@@ -154,7 +165,17 @@ void CPage1::OnProfileMenu()
     m_btnProfileMenu.GetWindowRect(&anchor);
     const UINT selected = menu.TrackPopupMenu(TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_RIGHTBUTTON,
         anchor.right, anchor.bottom, this);
-    if (selected) SendMessage(WM_COMMAND, selected, 0);
+    switch (selected)
+    {
+    case 0x2431: OnChainGroupOperation(true); break;
+    case 0x2432: OnChainGroupOperation(false); break;
+    case 0x2434: OnMoveChain(); break;
+    case 0x2435:
+        m_configScope.SetFocus();
+        m_configScope.ShowDropDown(TRUE);
+        break;
+    default: if (selected) SendMessage(WM_COMMAND, selected, 0); break;
+    }
 }
 
 BOOL CPage1::CanImportAllConfig()
@@ -205,6 +226,69 @@ private:
     CString m_summary;
     CModernButton m_cancel, m_confirm;
 };
+
+bool CompleteImportPreflight(ConfigImport::Pending& pending, CWnd* parent)
+{
+    if (pending.preflightIssues.IsEmpty()) return true;
+    CExperienceDialog dialog(parent, Localization::Get(L"experience.import_preflight"), 560, 358);
+    AsyncSnapshot<CString> rebind;
+    bool rebinding = false;
+    auto redraw = [&] {
+        CString state = pending.preflightIssues;
+        if (state.IsEmpty()) state = Localization::Format(L"experience.import_ready", pending.chains);
+        dialog.SetDlgItemText(0x3001, state);
+        dialog.SendDlgItemMessage(0x3002, CB_RESETCONTENT);
+        for (const auto& name : pending.subscriptionsToRebind)
+            dialog.SendDlgItemMessage(0x3002, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>((LPCTSTR)name));
+        dialog.SendDlgItemMessage(0x3002, CB_SETCURSEL, 0);
+        const bool canRebind = !pending.subscriptionsToRebind.empty();
+        dialog.Enable(0x3002, canRebind);
+        dialog.Enable(0x3003, canRebind);
+        dialog.Enable(0x3004, canRebind);
+        dialog.Enable(IDOK, pending.preflightIssues.IsEmpty());
+        dialog.Enable(IDCANCEL, true);
+    };
+    dialog.initialize = [&] {
+        dialog.Add(L"EDIT", L"", WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY, 0x3001, 14, 14, 532, 171);
+        dialog.Add(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0x3002, 14, 195, 532, 170);
+        dialog.Add(L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 0x3003, 14, 229, 532, 27);
+        dialog.SendDlgItemMessage(0x3003, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>((LPCTSTR)Localization::Get(L"experience.import_url")));
+        dialog.Button(Localization::Get(L"experience.import_rebind"), 0x3004, 14, 273, 150);
+        dialog.Add(L"STATIC", L"", SS_NOPREFIX, 0x3005, 174, 277, 372, 33);
+        dialog.Button(Localization::Get(L"experience.import_confirm"), IDOK, 337, 318, 106);
+        dialog.Button(Localization::Get(L"common.cancel"), IDCANCEL, 452, 318, 94);
+        redraw();
+    };
+    dialog.command = [&](UINT id, UINT notification) {
+        if (id != 0x3004 || notification != BN_CLICKED) return false;
+        if (rebinding) return true;
+        const int choice = (int)dialog.SendDlgItemMessage(0x3002, CB_GETCURSEL);
+        if (choice < 0 || choice >= (int)pending.subscriptionsToRebind.size()) return true;
+        CString url;
+        dialog.GetDlgItemText(0x3003, url);
+        url.Trim();
+        if (url.IsEmpty()) return true;
+        const CString profile = pending.subscriptionsToRebind[choice];
+        rebinding = rebind.Request([&pending, profile, url](CString& error) {
+            return pending.RebindSubscription(profile, url, error);
+        });
+        dialog.SetDlgItemText(0x3005, Localization::Get(rebinding ? L"experience.import_rebinding" : L"experience.import_rebind_failed"));
+        if (rebinding)
+            for (UINT control : {0x3002u, 0x3003u, 0x3004u, (UINT)IDOK, (UINT)IDCANCEL}) dialog.Enable(control, false);
+        return true;
+    };
+    dialog.tick = [&] {
+        if (!rebinding || rebind.Busy()) return;
+        auto result = rebind.Take();
+        rebinding = false;
+        dialog.SetDlgItemText(0x3003, L"");
+        dialog.SetDlgItemText(0x3005, result && result->succeeded ? CString() :
+            Localization::Get(L"experience.import_rebind_failed"));
+        redraw();
+    };
+    dialog.canClose = [&] { return !rebinding; };
+    return dialog.DoModal() == IDOK && pending.preflightIssues.IsEmpty();
+}
 }
 
 void CPage1::OnImportAllConfig()
@@ -228,9 +312,11 @@ void CPage1::ImportConfigFile(const CString& path)
         MessageBox(error, Localization::Get(L"import.title"), MB_OK | MB_ICONERROR);
         return;
     }
+	if (!CompleteImportPreflight(*pending, this)) return;
     CString backup = pending->backup.IsEmpty() ? Localization::Get(L"import.no_previous") : pending->backup;
     CString summary = Localization::Format(L"import.summary", (LPCTSTR)pending->source, (LPCTSTR)pending->destination,
         pending->profiles, (LPCTSTR)backup);
+    summary = Localization::Format(L"experience.import_ready", pending->chains) + L"\r\n\r\n" + summary;
     ImportConfigDialog confirm(summary, this);
     if (confirm.DoModal() != IDOK || !CanImportAllConfig()) return;
     if (!pending->ArmRestart(error))
@@ -421,6 +507,7 @@ void CPage1::OnPasteProfile()
         m_radioTargetFilterBypass.SetCheck(!proxy); m_radioTargetFilterProxy.SetCheck(proxy);
         // A shared profile is always a single server.
         m_chainHops.clear();
+        m_chainNodes.clear();
         SetChainMode(FALSE);
         UpdateChildFilterEnable();
         UpdateDnsRedirectEnable();

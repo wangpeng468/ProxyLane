@@ -5,7 +5,7 @@
 #include <vector>
 
 #define WM_NODE_LATENCY_PILL_HIT_TEST (WM_APP + 30)
-#define WM_NODE_LATENCY_REFRESH       (WM_APP + 211)
+#define WM_NODE_LATENCY_REFRESH       (WM_APP + 213)
 
 namespace UiTheme
 {
@@ -23,6 +23,7 @@ namespace UiTheme
 	COLORREF BorderSoft();
 
 	// Anti-aliased drawing (GDI+, available on Windows XP and later).
+	bool EnsureGdiplus();
 	// fill/border may be CLR_NONE to skip that part. `radius` is in pixels.
 	void FillRoundRect(HDC dc, const CRect& rect, int radius, COLORREF fill, COLORREF border);
 	void DrawElevationBadge(HDC dc, const CRect& rect);

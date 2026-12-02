@@ -45,10 +45,34 @@ struct CfgProxyItem
 	// profiles in chainHops, in order; its pi is a direct placeholder.
 	BOOL bChain = FALSE;
 	std::vector<CString> chainHops;
+	std::vector<CString> chainNodes; // Optional subscription node, indexed by hop.
+	CString chainGroup;
 	BOOL bVmess = FALSE;
 	Vmess::VmessNode vmess;
 	BOOL bSubscription = FALSE;
 	Vmess::SubscriptionConfig subscription;
+};
+
+struct ChainProfileGroup
+{
+	CString id;
+	CString name;
+	CString last;
+};
+
+struct ResolvedChainNode
+{
+	CString name;
+	CString protocol;
+	CString source;
+	CString host;
+};
+
+struct ResolvedProxyChain
+{
+	ProxyChain native;
+	std::vector<Vmess::MihomoChainHop> managed;
+	std::vector<ResolvedChainNode> nodes;
 };
 
 class CProxyProfileStore
@@ -59,7 +83,7 @@ public:
 	BOOL Load(CfgProxyItem& item) const;
 	int LoadAll(std::list<CfgProxyItem>& items, CString& lastSelectedName) const;
 	BOOL ListNames(std::vector<CString>& names) const;
-	BOOL Save(CfgProxyItem& item);
+	BOOL Save(CfgProxyItem& item, bool createOnly = false);
 	// Update only an existing node's connection fields; keep rules and last selection.
 	BOOL SaveConnection(CfgProxyItem& item);
 	// Update only the timezone fields without touching the editor's other draft.
@@ -67,6 +91,7 @@ public:
 	BOOL SaveLanguageSettings(LPCTSTR name, int mode, const CString& tag);
 	// Atomically updates only SubscriptionData of an existing SUBSCRIPTION profile.
 	BOOL SaveSubscriptionData(LPCTSTR name, const Vmess::SubscriptionConfig& sub);
+	BOOL Rename(const CString& oldName, const CString& newName);
 	BOOL Delete(LPCTSTR name);
 	void SetLastSelected(LPCTSTR name);
 
@@ -74,6 +99,12 @@ public:
 	static BOOL IsChainHop(const CfgProxyItem& item);
 	// Chain profiles that list `name` as a hop.
 	BOOL ListChainUsers(LPCTSTR name, std::vector<CString>& users) const;
+	void ListChainGroups(std::vector<ChainProfileGroup>& groups) const;
+	BOOL SaveChainGroup(ChainProfileGroup& group);
+	BOOL MoveChainToGroup(const CString& profile, const CString& groupId);
+	void RememberChain(LPCTSTR profile);
+	BOOL ResolveProfileChain(const CfgProxyItem& chain, ResolvedProxyChain& route,
+		CString& errorKey, CString& errorName) const;
 	// Builds the route of a chain from its saved hop profiles. On failure,
 	// errorKey is a localization key and errorName the offending hop, if any.
 	BOOL ResolveChain(const std::vector<CString>& hops, ProxyChain& chain,

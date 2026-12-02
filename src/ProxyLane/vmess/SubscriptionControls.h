@@ -161,7 +161,7 @@ public:
 
     const std::vector<Vmess::SubscriptionNode>& Nodes() const { return m_nodes; }
 
-    int Layout(int x, int y, int scrollY, int width, int gapX, int labelH, int fieldH)
+    int Layout(int x, int y, int scrollY, int width, int urlOffset, int gapX, int labelH, int fieldH)
     {
         if (!m_editUrl.GetSafeHwnd())
             return y;
@@ -178,9 +178,9 @@ public:
         const int spacing = S(2);
         const int rowStep = labelH + spacing + fieldH + S(8);
 
-        // Row 1: URL
-        move(m_lblUrl, x, y, width, labelH);
-        move(m_editUrl, x, y + labelH + spacing, width, fieldH);
+        // The URL shares the proxy type row.
+        move(m_lblUrl, x + urlOffset, y, width - urlOffset, labelH);
+        move(m_editUrl, x + urlOffset, y + labelH + spacing, width - urlOffset, fieldH);
         y += rowStep;
 
         // Row 2: Refresh button + status

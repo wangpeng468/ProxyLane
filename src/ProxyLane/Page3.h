@@ -6,6 +6,7 @@
 #include "ListCtrlEx.h"
 #include "ModernUI.h"
 #include "RecentApplications.h"
+#include "ProxyProfileStore.h"
 #include "BrowserLaunchWatch.h"
 #include "LaunchPanel.h"
 #include "AsyncSnapshot.h"
@@ -188,6 +189,7 @@ private:
 	CSoftEdit m_processSearch;
 	CToggleButton m_onlyHooked;
 	CStatic m_filterEmpty;
+	CModernButton m_showAllProcesses, m_launchEmpty, m_btnExitCheck, m_btnBrowseChains;
 	CProcessLoadingIndicator m_processLoadingIndicator;
 	CStatic m_quickProfileLabel;
 	CSoftCombo m_quickProfileCombo;
@@ -228,10 +230,14 @@ private:
 	BOOL m_syncingQuickNode = FALSE;
 	struct QuickGroupItem
 	{
-		enum Kind { DIRECT = 0, SUBSCRIPTION, CUSTOM_GROUP };
+		enum Kind { DIRECT = 0, SUBSCRIPTION, CUSTOM_GROUP, CHAIN_GROUP };
 		Kind kind = DIRECT;
 		CString name;
+		ChainProfileGroup chain;
 	};
+	bool m_browsingChainGroup = false;
+	CString m_browsedChainGroup;
+	CString m_activeWhenBrowsingChain;
 	std::vector<QuickGroupItem> m_quickGroups;
 	std::vector<CString> m_quickNodeNames;
 	struct CachedGroupLatency
@@ -257,11 +263,22 @@ private:
 		int delayMs = -1;
 	};
 	std::map<CString, CachedGroupLatency> m_latencyCache;
+	struct ChainMeasurementRow
+	{
+		std::string routeKey;
+		int latency = 0;
+		double download = 0;
+		bool limited = false;
+		CString latencyTime, downloadTime;
+	};
+	std::map<CString, ChainMeasurementRow> m_chainMeasurements;
 	Vmess::LatencyProbeSession m_latencySession;
 	std::shared_ptr<LatencyUiBridge> m_latencyBridge;
 	IGlobalProxy* m_latencyTestProxy = NULL;
 	std::vector<ActiveNativeTester> m_nativeTesters;
 	uint64_t m_latencyGeneration = 0;
+	bool m_automaticLatencyReady = false;
+	CString m_lastAutomaticLatencyGroup;
 	CString m_inFlightLatencyGroup;
 	std::vector<CString> m_inFlightItemKeys;
 	bool m_mihomoProbeExpected = false;
@@ -274,8 +291,11 @@ private:
 	afx_msg LRESULT OnLatencyProgress(WPARAM generation, LPARAM);
 	afx_msg LRESULT OnLatencyRefresh(WPARAM itemIndex, LPARAM comboHwnd);
 public:
+	void EnableAutomaticLatencyProbes();
 	void CancelLatencyProbe();
 	void InvalidateLatencyCache(LPCTSTR groupKey = NULL);
+	void RenameChainMeasurement(const CString& from, const CString& to);
+	void DeleteChainMeasurement(const CString& name) { m_chainMeasurements.erase(name); }
 	void OnTimezoneRouteChanged(BOOL forceProbe = FALSE);
 	void OnProxyTesterCallback(IProxyTester* pTester, int nErrorCode, WPARAM wParam, LPARAM lParam);
 private:
@@ -287,6 +307,11 @@ private:
 	afx_msg void OnQuickNodeDropdown();
 	afx_msg void OnQuickNodeSelChange();
 	afx_msg void OnLatencyProbeClicked();
+	afx_msg void OnExitCheck();
+	afx_msg void OnBrowseChains();
+	afx_msg void OnShowAllProcesses();
+	afx_msg void OnLaunchFromEmpty();
+	void ShowChainSpeedDialog();
 	void LayoutQuickProfileControls();
 	void RefreshTimezoneControls();
 	void RefreshLanguageControls();
@@ -342,7 +367,7 @@ private:
 	BOOL m_showingBrowserWarning = FALSE;
 	BOOL IsBrowserCandidateHooked(const BrowserLaunchWatch::Identity& identity) const;
 	BrowserLaunchWatch::Observation CaptureBrowserCandidates(LPCTSTR path, BOOL shellLaunch);
-	BOOL ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path);
+	BOOL ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path, const CString& arguments = CString());
 	std::vector<BrowserLaunchWatch::Identity> m_pendingBrowserSelection;
 	void WatchBrowserLaunch(BrowserLaunchWatch::Observation observation, DWORD pid, ULONGLONG time, DWORD started);
 	void CheckBrowserLaunches();
@@ -425,7 +450,8 @@ public:
 	AppLaunchResult LaunchInteractiveApplication(const InstalledApplications::Application& app,
 		AppLaunchElevationMode elevationMode = APP_LAUNCH_ELEVATION_AUTO,
 		const RecentApplications::Entry* saved = NULL);
-	void LaunchRecentApplication(const RecentApplications::Entry& entry);
+	AppLaunchResult LaunchRecentApplication(const RecentApplications::Entry& entry);
+	void PickApplicationToLaunch(bool returnToHooked);
 	void ShowApplicationLaunchResult(const CString& name, AppLaunchResult result);
 	CString InjectionFailureMessage() const;
 private:
@@ -474,6 +500,7 @@ public:
 	afx_msg LRESULT OnLaunchPanelProfile(WPARAM, LPARAM);
 	afx_msg LRESULT OnLaunchPanelEdit(WPARAM, LPARAM);
 	afx_msg LRESULT OnLaunchPanelShortcut(WPARAM, LPARAM);
+	afx_msg LRESULT OnLaunchPanelBinding(WPARAM, LPARAM);
 	afx_msg void OnBnClickedProcessToggle();
 	afx_msg void OnBnClickedStopProxy();
 	afx_msg void OnBnClickedTestProxy();

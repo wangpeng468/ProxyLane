@@ -8,7 +8,26 @@
 #include "SshKeyStore.h"
 #include "vmess\CoreCrypto.h"
 #include "vmess\VmessUiHelpers.h"
+#include "../../third_party/nlohmann/json.hpp"
+#include <algorithm>
 #include <set>
+
+namespace
+{
+	const wchar_t kChainGroupPrefix[] = L"chain_group_";
+
+	bool ValidChainGroup(const CString& id)
+	{
+		return id.IsEmpty() || Vmess::IsValidSubscriptionId(VmessUi::ToUtf8(id));
+	}
+
+	CString EncodeChainRoute(const nlohmann::json& route)
+	{
+		const std::string bytes = route.dump();
+		return VmessUi::FromUtf8(Vmess::EncodeBase64Standard(
+			reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()));
+	}
+}
 
 CProxyProfileStore::CProxyProfileStore(CIniFile& ini)
 	: m_ini(ini)
@@ -131,12 +150,16 @@ BOOL CProxyProfileStore::Load(CfgProxyItem& item) const
 
 	// Type=CHAIN marks a chain profile. Older versions do not know the type and
 	// skip the profile instead of running it as something else.
-	item.bChain = ((CString)item.pi.strProxyType).CompareNoCase(_T("CHAIN")) == 0;
+	const CString storedProtocol(item.pi.strProxyType);
+	const bool managedChain = storedProtocol.CompareNoCase(L"MIHOMO_CHAIN") == 0;
+	item.bChain = managedChain || storedProtocol.CompareNoCase(L"CHAIN") == 0;
 	item.bVmess = ((CString)item.pi.strProxyType).CompareNoCase(_T("VMESS")) == 0;
 	item.bSubscription = ((CString)item.pi.strProxyType).CompareNoCase(_T("SUBSCRIPTION")) == 0;
 	item.vmess = Vmess::VmessNode();
 	item.subscription = Vmess::SubscriptionConfig();
 	item.chainHops.clear();
+	item.chainNodes.clear();
+	item.chainGroup.Empty();
 	if (item.bSubscription)
 	{
 		const CString encrypted = m_ini.GetString(section, _T("SubscriptionData"));
@@ -187,8 +210,27 @@ BOOL CProxyProfileStore::Load(CfgProxyItem& item) const
 	}
 	if (item.bChain)
 	{
-		// Hop1, Hop2, ... up to the first missing key; there is no hop limit.
-		for (int i = 1; ; ++i)
+		item.chainGroup = m_ini.GetString(section, L"ChainGroup");
+		if (!ValidChainGroup(item.chainGroup))
+			return FALSE;
+		if (managedChain)
+		{
+			using nlohmann::json;
+			std::string bytes;
+			if (!Vmess::DecodeBase64Flexible(VmessUi::ToUtf8(m_ini.GetString(section, L"ChainRouteV1")), bytes))
+				return FALSE;
+			const json route = json::parse(bytes, nullptr, false);
+			if (!route.is_array()) return FALSE;
+			for (const auto& hop : route)
+			{
+				if (!hop.is_array() || hop.size() != 2 || !hop[0].is_string() || !hop[1].is_string())
+					return FALSE;
+				item.chainHops.push_back(VmessUi::FromUtf8(hop[0].get<std::string>()));
+				item.chainNodes.push_back(VmessUi::FromUtf8(hop[1].get<std::string>()));
+				if (!ProfileIniSection::IsValidName(item.chainHops.back())) return FALSE;
+			}
+		}
+		else for (int i = 1; ; ++i)
 		{
 			CString key;
 			key.Format(_T("Hop%d"), i);
@@ -286,7 +328,7 @@ namespace
 	}
 }
 
-BOOL CProxyProfileStore::Save(CfgProxyItem& item)
+BOOL CProxyProfileStore::Save(CfgProxyItem& item, bool createOnly)
 {
 	if (!ProfileIniSection::IsValidName(item.strName))
 	{
@@ -296,6 +338,18 @@ BOOL CProxyProfileStore::Save(CfgProxyItem& item)
 	return ConfigStorage::Update(m_ini.GetIniFileName(), [&](const CString& path) {
 	CIniFile ini; ini.SetIniFileName(path); ini.staging = true;
 	const CString section = ProfileIniSection::FromName(item.strName);
+	if (createOnly)
+	{
+		CIniFile::Section existing;
+		if (!ini.ReadSection(section, existing)) return false;
+		if (!existing.empty())
+		{
+			SetLastError(ERROR_ALREADY_EXISTS);
+			return false;
+		}
+	}
+	const CString previousGroup = ini.GetString(section, L"ChainGroup");
+	bool managedChain = false;
 	if (!ini.SetDWORD(section, _T("HookChildProcess"), item.bHookChildProcess)) return false;
 	if (!ini.SetDWORD(section, _T("HookTCP"), item.bHookTCP)) return false;
 	if (!ini.SetDWORD(section, _T("HookUDP"), item.bHookUDP)) return false;
@@ -318,8 +372,35 @@ BOOL CProxyProfileStore::Save(CfgProxyItem& item)
 	if (!ini.SetString(section, _T("ManualLanguageTag"), item.manualLanguageTag)) return false;
 	if (item.bChain)
 	{
-		// A chain stores its hops in place of a server.
-		if (!ini.SetString(section, _T("Type"), _T("CHAIN"))) return false;
+		if (!ValidChainGroup(item.chainGroup) || (!item.chainNodes.empty() && item.chainNodes.size() != item.chainHops.size()))
+			return false;
+		CProxyProfileStore staged(ini);
+		for (size_t i = 0; i < item.chainHops.size(); ++i)
+		{
+			CfgProxyItem hop;
+			hop.strName = item.chainHops[i];
+			managedChain = managedChain || (!item.chainNodes.empty() && !item.chainNodes[i].IsEmpty()) ||
+				(staged.Load(hop) && (hop.bVmess || hop.bSubscription));
+		}
+		if (!ini.SetString(section, L"Type", managedChain ? L"MIHOMO_CHAIN" : L"CHAIN") ||
+			!ini.SetString(section, L"ChainGroup", item.chainGroup))
+			return false;
+		if (managedChain)
+		{
+			auto route = nlohmann::json::array();
+			for (size_t i = 0; i < item.chainHops.size(); ++i)
+				route.push_back({ VmessUi::ToUtf8(item.chainHops[i]),
+					item.chainNodes.empty() ? std::string() : VmessUi::ToUtf8(item.chainNodes[i]) });
+			if (!ini.SetString(section, L"ChainRouteV1", EncodeChainRoute(route)))
+				return false;
+		}
+		if (ValidChainGroup(previousGroup) && previousGroup != item.chainGroup)
+		{
+			const CString groupSection = kChainGroupPrefix + previousGroup;
+			const CString remembered = ProfileIniSection::FromReference(ini.GetString(groupSection, L"Last"));
+			if (remembered.CompareNoCase(item.strName) == 0 && !ini.DeleteKeyName(groupSection, L"Last"))
+				return false;
+		}
 		const LPCTSTR serverKeys[] = { _T("Host"), _T("Port"), _T("User"), _T("Pass"), _T("Transport"), _T("PSK"), L"SshHostKey", L"SshAuth", L"SshPrivateKey", L"SshKeyFile", L"SshKeyPassphrase", L"VmessData", L"SubscriptionData" };
 		for (LPCTSTR key : serverKeys)
 			if (!ini.DeleteKeyName(section, key)) return false;
@@ -366,7 +447,8 @@ BOOL CProxyProfileStore::Save(CfgProxyItem& item)
 	}
 	// Write the hops, then drop the keys a longer chain (or a chain this profile
 	// never was) may have left behind.
-	const int hopCount = item.bChain ? (int)item.chainHops.size() : 0;
+	if (!managedChain && !ini.DeleteKeyName(section, L"ChainRouteV1")) return false;
+	const int hopCount = item.bChain && !managedChain ? (int)item.chainHops.size() : 0;
 	for (int i = 1; ; ++i)
 	{
 		CString key;
@@ -476,6 +558,77 @@ BOOL CProxyProfileStore::SaveSubscriptionData(LPCTSTR name, const Vmess::Subscri
 	});
 }
 
+BOOL CProxyProfileStore::Rename(const CString& oldName, const CString& newName)
+{
+	if (!ProfileIniSection::IsValidName(oldName) || !ProfileIniSection::IsValidName(newName))
+	{
+		SetLastError(ERROR_INVALID_NAME);
+		return FALSE;
+	}
+	const CString oldSection = ProfileIniSection::FromName(oldName);
+	const CString newSection = ProfileIniSection::FromName(newName);
+	const CString newReference = ProfileIniSection::ToReference(newName);
+	return RecentApplications::UpdateProfileBinding(m_ini.GetIniFileName(), [&](const CString& path) {
+		CIniFile ini; ini.SetIniFileName(path); ini.staging = true;
+		CIniFile::Section values;
+		std::list<CString> sections;
+		if (!ini.ReadSection(oldSection, values) || ini.GetSectionList(sections) < 0) return false;
+		if (values.empty()) { SetLastError(ERROR_NOT_FOUND); return false; }
+		if (oldSection.CompareNoCase(newSection) != 0 &&
+			std::any_of(sections.begin(), sections.end(), [&](const CString& section) {
+				return section.CompareNoCase(newSection) == 0;
+			}))
+		{
+			SetLastError(ERROR_ALREADY_EXISTS);
+			return false;
+		}
+		if (!ini.DeleteSection(oldSection) || !ini.WriteSection(newSection, values)) return false;
+
+		const auto updateReference = [&](const CString& section, LPCTSTR key) {
+			const CString saved = ProfileIniSection::FromReference(ini.GetString(section, key));
+			return saved.CompareNoCase(oldName) != 0 || ini.SetString(section, key, newReference);
+		};
+		if (!updateReference(L"options", L"lastselected")) return false;
+		const CString groupPrefix(kChainGroupPrefix);
+		for (const CString& section : sections)
+		{
+			if (section.Left(groupPrefix.GetLength()).CompareNoCase(groupPrefix) == 0 &&
+				!updateReference(section, L"Last"))
+				return false;
+			if (!ProfileIniSection::IsProfileSection(section) || section.CompareNoCase(oldSection) == 0)
+				continue;
+			const CString type = ini.GetString(section, L"Type");
+			if (type.CompareNoCase(L"CHAIN") == 0)
+			{
+				for (int i = 1; ; ++i)
+				{
+					CString key; key.Format(L"Hop%d", i);
+					if (ini.GetString(section, key).IsEmpty()) break;
+					if (!updateReference(section, key)) return false;
+				}
+			}
+			else if (type.CompareNoCase(L"MIHOMO_CHAIN") == 0)
+			{
+				std::string bytes;
+				if (!Vmess::DecodeBase64Flexible(VmessUi::ToUtf8(ini.GetString(section, L"ChainRouteV1")), bytes))
+					continue;
+				auto route = nlohmann::json::parse(bytes, nullptr, false);
+				if (!route.is_array()) continue;
+				bool changed = false;
+				for (auto& hop : route)
+					if (hop.is_array() && hop.size() == 2 && hop[0].is_string() &&
+						VmessUi::FromUtf8(hop[0].get<std::string>()).CompareNoCase(oldName) == 0)
+					{
+						hop[0] = VmessUi::ToUtf8(newName);
+						changed = true;
+					}
+				if (changed && !ini.SetString(section, L"ChainRouteV1", EncodeChainRoute(route))) return false;
+			}
+		}
+		return true;
+	});
+}
+
 BOOL CProxyProfileStore::Delete(LPCTSTR name)
 {
 	std::string subIdToDelete;
@@ -532,6 +685,191 @@ BOOL CProxyProfileStore::ListChainUsers(LPCTSTR name, std::vector<CString>& user
 			}
 		}
 	}
+	return TRUE;
+}
+
+void CProxyProfileStore::ListChainGroups(std::vector<ChainProfileGroup>& groups) const
+{
+	groups.clear();
+	const auto addGroup = [&](const CString& id) {
+		const CString section = kChainGroupPrefix + id;
+		ChainProfileGroup group;
+		group.id = id;
+		group.name = m_ini.GetString(section, L"Name");
+		group.last = ProfileIniSection::FromReference(m_ini.GetString(section, L"Last"));
+		if (id.IsEmpty() || !group.name.IsEmpty())
+			groups.push_back(std::move(group));
+	};
+	addGroup(CString());
+	std::list<CString> sections;
+	m_ini.GetSectionList(sections);
+	for (const CString& section : sections)
+	{
+		const int length = _countof(kChainGroupPrefix) - 1;
+		if (section.Left(length).CompareNoCase(kChainGroupPrefix) != 0) continue;
+		const CString id = section.Mid(length);
+		if (!id.IsEmpty() && ValidChainGroup(id)) addGroup(id);
+	}
+}
+
+BOOL CProxyProfileStore::SaveChainGroup(ChainProfileGroup& group)
+{
+	if (!ValidChainGroup(group.id) || !ProfileIniSection::IsValidName(group.name))
+		return FALSE;
+	const CString section = kChainGroupPrefix + group.id;
+	return ConfigStorage::Update(m_ini.GetIniFileName(), [&](const CString& path) {
+		CIniFile ini; ini.SetIniFileName(path); ini.staging = true;
+		std::vector<ChainProfileGroup> groups;
+		CProxyProfileStore(ini).ListChainGroups(groups);
+		for (const auto& other : groups)
+			if (other.id != group.id && other.name.CompareNoCase(group.name) == 0)
+			{
+				SetLastError(ERROR_ALREADY_EXISTS);
+				return false;
+			}
+		return ini.SetString(section, L"Name", group.name) != FALSE;
+	});
+}
+
+BOOL CProxyProfileStore::MoveChainToGroup(const CString& profile, const CString& groupId)
+{
+	if (!ValidChainGroup(groupId)) return FALSE;
+	return ConfigStorage::Update(m_ini.GetIniFileName(), [&](const CString& path) {
+		CIniFile ini; ini.SetIniFileName(path); ini.staging = true;
+		CProxyProfileStore store(ini);
+		CfgProxyItem item{};
+		item.strName = profile;
+		std::vector<ChainProfileGroup> groups;
+		store.ListChainGroups(groups);
+		if (!store.Load(item) || !item.bChain || std::none_of(groups.begin(), groups.end(),
+			[&](const ChainProfileGroup& group) { return group.id == groupId; })) return false;
+		if (item.chainGroup == groupId) return true;
+		const CString old = kChainGroupPrefix + item.chainGroup;
+		if (ProfileIniSection::FromReference(ini.GetString(old, L"Last")).CompareNoCase(profile) == 0 &&
+			!ini.SetString(old, L"Last", L"")) return false;
+		return ini.SetString(ProfileIniSection::FromName(profile), L"ChainGroup", groupId) != FALSE;
+	});
+}
+
+void CProxyProfileStore::RememberChain(LPCTSTR profile)
+{
+	CfgProxyItem item;
+	item.strName = profile;
+	if (!Load(item) || !item.bChain) return;
+	const CString section = kChainGroupPrefix + item.chainGroup;
+	const CString reference = ProfileIniSection::ToReference(item.strName);
+	if (m_ini.GetString(section, L"Last") != reference)
+		m_ini.SetString(section, L"Last", reference);
+}
+
+BOOL CProxyProfileStore::ResolveProfileChain(const CfgProxyItem& chain, ResolvedProxyChain& route,
+	CString& errorKey, CString& errorName) const
+{
+	route = {};
+	errorName.Empty();
+	if (chain.chainHops.size() < 2)
+	{
+		errorKey = L"profile.chain_too_short";
+		return FALSE;
+	}
+	std::vector<CfgProxyItem> items(chain.chainHops.size());
+	bool managed = false;
+	for (size_t i = 0; i < items.size(); ++i)
+	{
+		auto& item = items[i];
+		item.strName = chain.chainHops[i];
+		const CString node = i < chain.chainNodes.size() ? chain.chainNodes[i] : CString();
+		errorName = node.IsEmpty() ? item.strName : node;
+		for (size_t j = 0; j < i; ++j)
+			if (chain.chainHops[j].CompareNoCase(item.strName) == 0 &&
+				(j < chain.chainNodes.size() ? chain.chainNodes[j] : CString()) == node)
+			{
+				errorKey = L"profile.chain_duplicate";
+				return FALSE;
+			}
+		if (!Load(item))
+		{
+			errorKey = L"profile.chain_missing";
+			return FALSE;
+		}
+		if ((!!item.bSubscription != !node.IsEmpty()) || (!item.bSubscription && !item.bVmess && !IsChainHop(item)))
+		{
+			errorKey = L"profile.chain_invalid_hop";
+			return FALSE;
+		}
+		managed = managed || item.bSubscription || item.bVmess;
+	}
+	ResolvedProxyChain resolved;
+	if (!managed && !ResolveChain(chain.chainHops, resolved.native, errorKey, errorName))
+		return FALSE;
+	const CString dir = ConfigStorage::Directory(m_ini.GetIniFileName());
+	for (size_t i = 0; i < items.size(); ++i)
+	{
+		auto& item = items[i];
+		auto& pi = item.pi;
+		const int type = pi.GetProxyType();
+		errorName = item.strName;
+		ResolvedChainNode info;
+		info.name = item.strName;
+		std::string host = VmessUi::ToUtf8(CString(pi.strProxyHost));
+		unsigned port = pi.nProxyPort;
+		info.protocol = (CString)pi.strProxyType;
+		Vmess::MihomoChainHop hop;
+		if (item.bSubscription)
+		{
+			info.name = chain.chainNodes[i];
+			info.source = item.strName;
+			errorName = info.name;
+			hop.node = VmessUi::ToUtf8(info.name);
+			const auto path = Vmess::GetSubscriptionCachePath((LPCTSTR)dir, item.subscription.id);
+			std::vector<Vmess::SubscriptionNode> nodes;
+			hop.subscription = Vmess::SnapshotChainSubscription(path, (LPCTSTR)(dir + L"\\core-runtime"), nodes);
+			const auto match = [&](const Vmess::SubscriptionNode& n) { return n.name == hop.node; };
+			const auto selected = std::find_if(nodes.begin(), nodes.end(), match);
+			if (!hop.subscription || selected == nodes.end() || std::find_if(selected + 1, nodes.end(), match) != nodes.end() ||
+				selected->type == "direct" || selected->type == "pass" || selected->type == "compatible" ||
+				selected->type == "reject" || selected->type == "reject-drop")
+			{
+				errorKey = L"profile.chain_node_unavailable";
+				return FALSE;
+			}
+			info.protocol = VmessUi::FromUtf8(selected->type);
+			host = selected->server;
+			port = selected->port;
+		}
+		else if (managed)
+		{
+			if (item.bVmess)
+			{
+				hop.proxy.type = Vmess::CustomMihomoProbeEntry::VMESS;
+				hop.proxy.vmess = item.vmess;
+			}
+			else
+			{
+				if (type == PROXYTYPE_SSH || item.nTransportMode != PROXY_TRANSPORT_PLAIN)
+				{
+					errorKey = L"profile.chain_mixed_unsupported";
+					return FALSE;
+				}
+				hop.proxy.type = type == PROXYTYPE_SOCKS5 ? Vmess::CustomMihomoProbeEntry::SOCKS5 : Vmess::CustomMihomoProbeEntry::HTTP;
+				hop.proxy.host = host;
+				hop.proxy.port = static_cast<uint16_t>(port);
+				hop.proxy.username = VmessUi::ToUtf8(CString(pi.strProxyUser));
+				hop.proxy.password = VmessUi::ToUtf8(CString(pi.strProxyPass));
+			}
+		}
+		if (managed) resolved.managed.push_back(std::move(hop));
+		info.protocol.MakeUpper();
+		if (!host.empty() && port)
+		{
+			CString address = VmessUi::FromUtf8(host);
+			if (address.Find(L':') >= 0 && address.Left(1) != L"[") address = L"[" + address + L"]";
+			info.host.Format(L"%s:%u", (LPCTSTR)address, port);
+		}
+		resolved.nodes.push_back(std::move(info));
+	}
+	route = std::move(resolved);
+	errorName.Empty();
 	return TRUE;
 }
 

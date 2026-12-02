@@ -10,8 +10,10 @@ namespace TimezoneProbe
 	{
 		ProxyTimezonePayload zone = {};
 		CString iana;
+		CString publicAddress;
+		CString country;
 		DWORD language = PROXY_LANGUAGE_SYSTEM;
 	};
 	Result QueryViaProxy(const ProxyInfo& proxy, const std::vector<ProxyInfo>* chain,
-		bool wantZone, bool wantLanguage);
+		bool wantZone, bool wantLanguage, bool wantExit = false);
 }

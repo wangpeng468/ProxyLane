@@ -11,9 +11,9 @@ BOOL IsProxyLaneExecutable(const CString& path);
 // Accepts both an unresolved .lnk and a Shell-resolved application. Never launches anything.
 DecodeResult Decode(const InstalledApplications::Application& source,
     InstalledApplications::Application& target, AutomationOptions& options);
-HRESULT Create(const CString& destination, const CString& profile,
+HRESULT Create(const CString& destination, const AutomationOptions& route, const CString& label,
     const RecentApplications::Entry& entry);
-BOOL PromptCreate(CWnd* owner, const CString& profile, const RecentApplications::Entry& entry,
+BOOL PromptCreate(CWnd* owner, const RecentApplications::Entry& entry,
     const std::function<BOOL()>& stillCurrent);
 BOOL Start(const AutomationOptions& options);
 int ChooseProfile(HWND owner, const CString& shortcutProfile, const CString& currentProfile);

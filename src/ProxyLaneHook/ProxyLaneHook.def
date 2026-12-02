@@ -1,5 +1,6 @@
 EXPORTS
 	QueryTimezoneHttps
+	MeasureProxyChainHttps
 	GetGlobalProxyInstance
 	ReleaseGlobalProxyInstance
 	gp_HookWinsock

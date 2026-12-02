@@ -23,6 +23,8 @@
     <ClCompile Include="..\..\..\src\ProxyLane\ConfigStorage.cpp" />
     <ClCompile Include="..\..\..\src\ProxyLane\Base64.cpp" />
     <ClCompile Include="..\..\..\src\ProxyLane\Localization.cpp" />
+    <ClCompile Include="..\..\..\src\ProxyLane\vmess\VmessConfig.cpp" />
+    <ClCompile Include="..\..\..\src\ProxyLane\vmess\CoreCrypto.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

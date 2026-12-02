@@ -33,6 +33,10 @@ public:
 	BOOL ActivateProfileCommandServer(LPCTSTR profileName, HWND notifyWindow);
 	void DeactivateProfileCommandServer();
 	BOOL IsProfileCommandServerActive(LPCTSTR profileName = NULL) const;
+	BOOL ActivateUnifiedCommandServer(HWND notifyWindow);
+	void DeactivateUnifiedCommandServer() { m_unifiedCommandBroker.StopServer(); }
+	BOOL IsUnifiedCommandServerActive() const { return m_unifiedCommandBroker.IsServerActive(); }
+	bool IsFixedProxyHost() const { return m_automationOptions.proxyMode == LaunchProxyMode::Fixed; }
 	BOOL RequiresProfileCommandOwnership() const { return m_requiresProfileCommandOwnership; }
 	void ReleaseAutomationLaunchGate();
 	void ScheduleConfigImport(std::unique_ptr<ConfigImport::Pending> pending) { m_configImport = std::move(pending); }
@@ -52,6 +56,7 @@ private:
 	int m_automationExitCode;
 	BOOL m_requiresProfileCommandOwnership;
 	CProfileCommandBroker m_profileCommandBroker;
+	CProfileCommandBroker m_unifiedCommandBroker;
 	std::unique_ptr<ConfigImport::Pending> m_configImport;
 };
 

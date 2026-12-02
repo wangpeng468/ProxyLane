@@ -1,4 +1,4 @@
-"""Headless launch/forwarding checks; uses only temporary portable configurations."""
+"""Shortcut launch, forwarding and badge checks with temporary portable configurations."""
 import argparse
 import json
 import os
@@ -15,6 +15,8 @@ import win32gui
 import win32process
 from win32com.propsys import propsys, pscon
 import re
+
+from BrowserReuseE2ETests import drop
 
 PROBE = '''import ctypes,json,os,sys
 with open(sys.argv[1], "w", encoding="utf-8") as f:
@@ -63,12 +65,21 @@ dnsOpt=1
         working.mkdir()
         probe = root / "probe.py"
         probe.write_text(PROBE, encoding="utf-8")
+        window_probe = root / "window_probe.py"
+        window_probe.write_text(PROBE + '''import tkinter
+window = tkinter.Tk()
+window.title("ProxyLane shortcut test application")
+window.geometry("550x250+80+70")
+window.after(60000, window.destroy)
+window.mainloop()
+''', encoding="utf-8")
         plain_arguments = ["--help", "space argument", 'embedded"quote', "trailing space\\", "中文", ""]
         os.environ["PROXYLANE_TEST_SHORTCUT_ENV_7B6A"] = str(working)
         expected = plain_arguments + ["--user-data-dir=" + os.environ["APPDATA"] + "\\browser-W",
                                       "--test-dir=" + str(working) + "\\browser-W",
                                       "%PROXYLANE_TEST_UNDEFINED_7B6A%"]
         owners = []
+        window_probes = []
 
         def main_window(pid):
             windows = []
@@ -101,17 +112,17 @@ dnsOpt=1
             assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchCommand).GetValue() == '"' + str(executable) + '"'
             assert store.GetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource).GetValue() == "ProxyLane"
 
-        def application_arguments(output):
-            return (subprocess.list2cmdline([str(probe), str(output)] + plain_arguments) +
+        def application_arguments(output, script=probe):
+            return (subprocess.list2cmdline([str(script), str(output)] + plain_arguments) +
                     ' --user-data-dir="%APPDATA%\\browser-W"' +
                     ' --test-dir="%PROXYLANE_TEST_SHORTCUT_ENV_7B6A%\\browser-W"' +
                     ' %PROXYLANE_TEST_UNDEFINED_7B6A%')
 
-        def command(exe, output, legacy=False):
+        def command(exe, output, legacy=False, script=probe):
             prefix = subprocess.list2cmdline([str(exe), "--auto", "--profile", "ShortcutTest", "--run", sys.executable,
                                              "--shortcut", "--app-name", "Shortcut test application 中文",
                                              "--working-directory", str(working)])
-            raw = application_arguments(output)
+            raw = application_arguments(output, script)
             return prefix + (" --arguments " + subprocess.list2cmdline([raw]) if legacy else " -- " + raw)
 
         def verify(output, extra=()):
@@ -119,6 +130,31 @@ dnsOpt=1
             assert result["args"] == expected + list(extra), result
             assert os.path.normcase(result["cwd"]) == os.path.normcase(str(working)), result
             assert result["hooked"], result
+            return result["pid"]
+
+        def expect_badge(owner_pid, output):
+            target_pid = verify(output)
+            window_probes.append(psutil.Process(target_pid))
+            deadline = time.monotonic() + 5
+            target_seen = False
+            while time.monotonic() < deadline:
+                windows = []
+                win32gui.EnumWindows(lambda hwnd, _: windows.append(hwnd), None)
+                for index, hwnd in enumerate(windows):
+                    if (win32gui.GetWindowText(hwnd) == "ProxyLane shortcut test application" and
+                            win32process.GetWindowThreadProcessId(hwnd)[1] == target_pid and win32gui.IsWindowVisible(hwnd)):
+                        target_seen = True
+                        if index:
+                            badge = windows[index - 1]
+                            if (win32gui.GetClassName(badge) == "ProxyLaneBadgePillWnd" and
+                                    win32process.GetWindowThreadProcessId(badge)[1] == owner_pid and
+                                    win32gui.IsWindowVisible(badge)):
+                                return
+                time.sleep(.05)
+            assert target_seen, f"No visible application window for {output.stem}"
+            details = [(win32gui.GetWindowText(hwnd), win32gui.GetClassName(hwnd), win32gui.IsWindowVisible(hwnd))
+                       for hwnd in windows if win32process.GetWindowThreadProcessId(hwnd)[1] in (owner_pid, target_pid)]
+            raise AssertionError(f"No visible proxy badge for {output.stem}: {details}")
 
         def stop_owners():
             for process in psutil.process_iter(["exe", "pid"]):
@@ -210,6 +246,7 @@ dnsOpt=1
             # existing-instance test above cannot catch taskbar identity leakage.
             output.unlink()
             shortcut.IconLocation = str(Path(os.environ["SystemRoot"]) / "System32/cmd.exe") + ",0"
+            shortcut.Arguments = command(executable, output, script=window_probe)[len(subprocess.list2cmdline([str(executable)])) + 1:]
             shortcut.Save()
             os.startfile(str(root / "Example (ShortcutTest).lnk"))
             verify(output)
@@ -218,8 +255,16 @@ dnsOpt=1
             assert len(resident) == 1, resident
             expect_visibility(resident[0], False)
             verify_taskbar_identity(resident[0])
+            expect_badge(resident[0], output)
+            print("PASS: cold shortcut launch shows the application badge while ProxyLane stays in tray", flush=True)
             open_from_tray(resident[0])
             verify_taskbar_identity(resident[0])
+            interactive_output = root / "interactive.json"
+            ordinary.Arguments = application_arguments(interactive_output, window_probe)
+            ordinary.Save()
+            drop(main_window(resident[0]), ordinary_path)
+            expect_badge(resident[0], interactive_output)
+            print("PASS: dropping an application into the restored ProxyLane also shows its badge", flush=True)
             saved_link = shell.CreateShortcut(str(root / "Example (ShortcutTest).lnk"))
             assert "cmd.exe" in saved_link.IconLocation.lower()
             print("PASS: cold launch from a cmd-icon link preserves PL taskbar identity when opened from tray", flush=True)
@@ -231,6 +276,12 @@ dnsOpt=1
             print("PASS: x86-to-x64 bootstrap preserves the extended options", flush=True)
         finally:
             stop_owners()
+            for process in window_probes:
+                try:
+                    process.terminate()
+                    process.wait(5)
+                except psutil.NoSuchProcess:
+                    pass
 
 
 if __name__ == "__main__":

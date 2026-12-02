@@ -12,6 +12,7 @@ namespace
 	const int kActionsHeight = 88;
 	const UINT_PTR kSnapTimer = 1;
 	const UINT_PTR kEdgeTimer = 3;
+	const UINT_PTR kFixedTipTimer = 4;
 	// Win7 gestures are resolved dynamically to preserve the XP build target.
 	struct PanInfo {
 		UINT cbSize; DWORD flags; DWORD id; HWND target; POINTS point;
@@ -81,6 +82,77 @@ namespace
 }
 
 IMPLEMENT_DYNAMIC(CLaunchPanel, CWnd)
+
+BEGIN_MESSAGE_MAP(CLaunchTileTip, CWnd)
+	ON_WM_PAINT()
+	ON_WM_NCHITTEST()
+END_MESSAGE_MAP()
+
+void CLaunchTileTip::Show(CWnd* owner, const CRect& anchor, const CString& heading, const CString& text)
+{
+	if (!GetSafeHwnd() && !CreateEx(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+		AfxRegisterWndClass(0), L"", WS_POPUP, CRect(0, 0, 0, 0), owner, 0)) return;
+	const int dpi = UiTheme::WindowDpi(owner->GetSafeHwnd());
+	if (dpi != m_dpi)
+	{
+		m_headingFont.DeleteObject();
+		m_bodyFont.DeleteObject();
+		UiTheme::CreateUiFont(m_headingFont, owner->GetSafeHwnd(), 9, FW_BOLD);
+		UiTheme::CreateUiFont(m_bodyFont, owner->GetSafeHwnd(), 9);
+		m_dpi = dpi;
+	}
+	MONITORINFO monitor = { sizeof(monitor) };
+	if (!GetMonitorInfo(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+	const CRect work(monitor.rcWork);
+	const int pad = MulDiv(9, dpi, 96);
+	const int width = min(MulDiv(420, dpi, 96), work.Width());
+	const UINT flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+	CClientDC dc(this);
+	CFont* old = dc.SelectObject(&m_headingFont);
+	m_headingBounds.SetRect(pad * 2, pad * 2, width - pad * 2, pad * 2);
+	if (!heading.IsEmpty()) dc.DrawText(heading, &m_headingBounds, flags | DT_CALCRECT);
+	m_headingBounds.right = width - pad * 2;
+	dc.SelectObject(&m_bodyFont);
+	const int bodyTop = heading.IsEmpty() ? pad : m_headingBounds.bottom + pad * 2;
+	m_bodyBounds.SetRect(pad * 2, bodyTop, width - pad * 2, bodyTop);
+	dc.DrawText(text, &m_bodyBounds, flags | DT_CALCRECT);
+	m_bodyBounds.right = width - pad * 2;
+	dc.SelectObject(old);
+	const int height = m_bodyBounds.bottom + pad;
+	const int x = max(work.left, min(anchor.left, work.right - width));
+	const int y = anchor.bottom + pad + height <= work.bottom ? anchor.bottom + pad :
+		max(work.top, anchor.top - pad - height);
+	m_heading = heading;
+	m_text = text;
+	SetWindowText(heading.IsEmpty() ? text : heading + L"\r\n" + text);
+	SetWindowPos(&wndTop, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+	Invalidate(FALSE);
+}
+
+void CLaunchTileTip::OnPaint()
+{
+	CPaintDC dc(this);
+	CRect bounds;
+	GetClientRect(&bounds);
+	dc.FillSolidRect(bounds, RGB(255, 255, 255));
+	dc.Draw3dRect(bounds, UiTheme::AccentSoftBorder(), UiTheme::AccentSoftBorder());
+	const UINT flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+	dc.SetBkMode(TRANSPARENT);
+	CFont* old = dc.SelectObject(&m_headingFont);
+	if (!m_heading.IsEmpty())
+	{
+		CRect header(m_headingBounds);
+		const int inset = MulDiv(5, m_dpi, 96);
+		header.InflateRect(inset, inset);
+		UiTheme::FillRoundRect(dc, header, inset, UiTheme::AccentSoft(), CLR_NONE);
+		dc.SetTextColor(UiTheme::Accent());
+		dc.DrawText(m_heading, &m_headingBounds, flags);
+	}
+	dc.SelectObject(&m_bodyFont);
+	dc.SetTextColor(UiTheme::TextPrimary());
+	dc.DrawText(m_text, &m_bodyBounds, flags);
+	dc.SelectObject(old);
+}
 
 BEGIN_MESSAGE_MAP(CLaunchProfileLink, CButton)
 	ON_WM_MOUSEMOVE()
@@ -245,6 +317,7 @@ BOOL CLaunchPanel::Create(CWnd* parent, UINT id)
 void CLaunchPanel::OnDestroy()
 {
 	StopMotion();
+	if (m_tileTip.GetSafeHwnd()) m_tileTip.DestroyWindow();
 	CWnd::OnDestroy();
 }
 
@@ -510,6 +583,9 @@ void CLaunchPanel::SetHotTile(int index)
 {
 	if (m_hot == index) return;
 	m_hot = index;
+	HideTileTip();
+	if (index >= 0 && !m_tiles[index].fixedProxy.IsEmpty())
+		SetTimer(kFixedTipTimer, 420, NULL);
 	if (GetSafeHwnd()) Invalidate(FALSE);
 }
 
@@ -535,6 +611,7 @@ void CLaunchPanel::OnSize(UINT type, int cx, int cy)
 
 void CLaunchPanel::ClearTooltips()
 {
+	HideTileTip();
 	if (!m_tooltip.GetSafeHwnd()) return;
 	m_tooltip.Pop();
 	for (int i = 0; i < m_tipCount; ++i) m_tooltip.DelTool(this, i + 1);
@@ -557,8 +634,24 @@ void CLaunchPanel::RebuildTooltips()
 			CRect remove = RemoveRect(index);
 			m_tooltip.AddTool(this, Localization::Get(L"recent.remove"), &remove, ++m_tipCount);
 		}
-		m_tooltip.AddTool(this, m_tiles[index].tip + L"\r\n" + Localization::Get(m_organizing ? L"launch.organize_active" : L"launch.organize_hint"), &rect, ++m_tipCount);
+		if (m_organizing || m_tiles[index].fixedProxy.IsEmpty())
+			m_tooltip.AddTool(this, m_tiles[index].tip + L"\r\n" + Localization::Get(m_organizing ? L"launch.organize_active" : L"launch.organize_hint"), &rect, ++m_tipCount);
 	}
+}
+
+void CLaunchPanel::HideTileTip()
+{
+	KillTimer(kFixedTipTimer);
+	if (m_tileTip.GetSafeHwnd()) m_tileTip.ShowWindow(SW_HIDE);
+}
+
+void CLaunchPanel::ShowTileTip(int index)
+{
+	if (m_busyTile >= 0 || m_organizing || IsInteracting() || m_animating || m_dragging ||
+		index < m_firstTile || index >= m_firstTile + VisibleTileCount()) return;
+	CRect anchor = TileRect(index);
+	ClientToScreen(&anchor);
+	m_tileTip.Show(this, anchor, m_tiles[index].fixedProxy, m_tiles[index].tip);
 }
 
 void CLaunchPanel::StopMotion()
@@ -609,6 +702,12 @@ void CLaunchPanel::AnimateToPage(int page)
 
 void CLaunchPanel::OnTimer(UINT_PTR eventId)
 {
+	if (eventId == kFixedTipTimer)
+	{
+		KillTimer(kFixedTipTimer);
+		ShowTileTip(m_hot);
+		return;
+	}
 	if (eventId == kEdgeTimer) {
 		if (m_reordering && m_edgeDirection && GetTickCount() - m_edgeSince >= 650) {
 			const int page = LaunchPanelPaging::ClampPage(m_firstTile / TileCapacity() + m_edgeDirection, PageCount());
@@ -990,6 +1089,21 @@ void CLaunchPanel::OnPaint()
 			}
 			else if (m_tiles[i].icon)
 				::DrawIconEx(dc.m_hDC, iconLeft, iconTop, m_tiles[i].icon, iconSize, iconSize, 0, NULL, DI_NORMAL);
+			if (!m_tiles[i].fixedProxy.IsEmpty())
+			{
+				const int side = Scale(m_compact ? 13 : 15);
+				const int right = iconLeft + iconSize + Scale(3), top = iconTop - Scale(3);
+				const CRect badge(right - side, top, right, top + side);
+				UiTheme::FillRoundRect(dc, badge, side / 2, UiTheme::Accent(), RGB(255, 255, 255));
+				const int center = badge.CenterPoint().x;
+				CPen pen(PS_SOLID, max(1, Scale(1)), RGB(255, 255, 255));
+				CPen* oldPen = dc.SelectObject(&pen);
+				CGdiObject* oldBrush = dc.SelectStockObject(NULL_BRUSH);
+				dc.RoundRect(CRect(center - Scale(2), top + Scale(3), center + Scale(2), top + Scale(8)), CPoint(Scale(3), Scale(3)));
+				dc.SelectObject(oldBrush);
+				dc.SelectObject(oldPen);
+				dc.FillSolidRect(center - Scale(3), top + Scale(6), Scale(6), Scale(4), RGB(255, 255, 255));
+			}
 			if (m_tiles[i].elevated)
 			{
 				const int right = iconLeft + iconSize + Scale(2), bottom = iconTop + iconSize + Scale(2);
@@ -1116,9 +1230,11 @@ void CLaunchPanel::OnContextMenu(CWnd*, CPoint point)
 
 void CLaunchPanel::ShowTileMenu(int index, CPoint screenPoint)
 {
-	enum { CMD_OPEN = 1, CMD_OPEN_ADMIN, CMD_SHORTCUT, CMD_REORDER, CMD_REMOVE };
+	enum { CMD_OPEN = 1, CMD_OPEN_ADMIN, CMD_SHORTCUT, CMD_REORDER, CMD_REMOVE, CMD_BIND, CMD_UNBIND };
 	const Tile tile = m_tiles[index];
 	FinishOrganizing();
+	HideTileTip();
+	if (m_tooltip.GetSafeHwnd()) m_tooltip.Pop();
 	CModernPopupMenu menu;
 	if (!menu.CreatePopupMenu()) return;
 	const UINT unavailable = tile.available ? 0 : MF_GRAYED;
@@ -1128,12 +1244,18 @@ void CLaunchPanel::ShowTileMenu(int index, CPoint screenPoint)
 		menu.AppendMenu(MF_STRING | unavailable, CMD_OPEN_ADMIN, Localization::Get(L"launch.menu_open_admin"));
 	menu.AppendMenu(MF_SEPARATOR);
 	menu.AppendMenu(MF_STRING | unavailable, CMD_SHORTCUT, Localization::Get(L"shortcut.create"));
+	menu.AppendMenu(MF_STRING | unavailable, CMD_BIND,
+		Localization::Get(tile.fixedProxy.IsEmpty() ? L"app_proxy.set" : L"app_proxy.change"));
+	if (!tile.fixedProxy.IsEmpty())
+		menu.AppendMenu(MF_STRING, CMD_UNBIND, Localization::Get(L"app_proxy.unbind"));
 	menu.AppendMenu(MF_STRING | (m_tiles.size() > 1 ? 0 : MF_GRAYED), CMD_REORDER, Localization::Get(L"launch.menu_reorder"));
 	menu.AppendMenu(MF_SEPARATOR);
 	menu.AppendMenu(MF_STRING, CMD_REMOVE, Localization::Get(L"recent.remove"));
 	menu.SetItemIcon(CMD_OPEN, CModernPopupMenu::LAUNCH);
 	menu.SetItemIcon(CMD_OPEN_ADMIN, CModernPopupMenu::SHIELD);
 	menu.SetItemIcon(CMD_SHORTCUT, CModernPopupMenu::LINK);
+	menu.SetItemIcon(CMD_BIND, CModernPopupMenu::PIN);
+	menu.SetItemIcon(CMD_UNBIND, CModernPopupMenu::UNPIN);
 	menu.SetItemIcon(CMD_REORDER, CModernPopupMenu::REORDER);
 	menu.SetItemIcon(CMD_REMOVE, CModernPopupMenu::REMOVE);
 	if (tile.available) menu.SetDefaultItem(tile.elevated && !tile.packaged ? CMD_OPEN_ADMIN : CMD_OPEN);
@@ -1156,6 +1278,10 @@ void CLaunchPanel::ShowTileMenu(int index, CPoint screenPoint)
 		break;
 	case CMD_SHORTCUT:
 		parent->SendMessage(WM_LAUNCH_PANEL_SHORTCUT, 0, reinterpret_cast<LPARAM>(&tile.id));
+		break;
+	case CMD_BIND:
+	case CMD_UNBIND:
+		parent->SendMessage(WM_LAUNCH_PANEL_BINDING, command == CMD_UNBIND, reinterpret_cast<LPARAM>(&tile.id));
 		break;
 	case CMD_REORDER:
 		m_pressed = current;
@@ -1186,10 +1312,10 @@ void CLaunchPanel::OnKeyDown(UINT character, UINT repeatCount, UINT flags)
 	{
 		switch (character)
 		{
-		case VK_LEFT: m_focusTile = max(0, m_focusTile - 1); EnsureFocusVisible(); return;
-		case VK_RIGHT: m_focusTile = min(count - 1, m_focusTile + 1); EnsureFocusVisible(); return;
-		case VK_HOME: m_focusTile = 0; EnsureFocusVisible(); return;
-		case VK_END: m_focusTile = count - 1; EnsureFocusVisible(); return;
+		case VK_LEFT: m_focusTile = max(0, m_focusTile - 1); EnsureFocusVisible(); ShowTileTip(m_focusTile); return;
+		case VK_RIGHT: m_focusTile = min(count - 1, m_focusTile + 1); EnsureFocusVisible(); ShowTileTip(m_focusTile); return;
+		case VK_HOME: m_focusTile = 0; EnsureFocusVisible(); ShowTileTip(m_focusTile); return;
+		case VK_END: m_focusTile = count - 1; EnsureFocusVisible(); ShowTileTip(m_focusTile); return;
 		case VK_RETURN:
 		case VK_SPACE:
 			if (!(flags & KF_REPEAT)) ActivateTile(m_focusTile);
@@ -1202,12 +1328,14 @@ void CLaunchPanel::OnKeyDown(UINT character, UINT repeatCount, UINT flags)
 void CLaunchPanel::OnSetFocus(CWnd* oldWindow)
 {
 	CWnd::OnSetFocus(oldWindow);
+	ShowTileTip(m_focusTile);
 	Invalidate(FALSE);
 }
 
 void CLaunchPanel::OnKillFocus(CWnd* newWindow)
 {
 	CWnd::OnKillFocus(newWindow);
+	HideTileTip();
 	FinishOrganizing();
 	Invalidate(FALSE);
 }

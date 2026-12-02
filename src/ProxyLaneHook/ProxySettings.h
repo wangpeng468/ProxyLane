@@ -11,6 +11,8 @@ public:
 
 
 	BOOL GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI);
+	BOOL GetTcpProxyRoute(const LPPRCClient client, LPProxyInfo proxy, LPProxySettingsInfo settings,
+		LPProxyInfo chain, INT capacity, INT* count) override;
 	BOOL GetProxySettings(LPProxySettingsInfo lpPSI);
 	INT GetProxyChain(const LPPRCClient pPRCC, LPProxyInfo lpHops, INT nCapacity);
 	BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload);

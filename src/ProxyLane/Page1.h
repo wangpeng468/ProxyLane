@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "ChainRouteView.h"
+#include "vmess/LatencyProbe.h"
 
 #include "..\ProxyLaneHook\ProxyModule.h"
 #include "..\ProxyLaneHook\ProxyDataHandle.h"
@@ -17,6 +18,7 @@
 #include "AsyncSnapshot.h"
 #include "ProxyBadgeOverlay.h"
 #include "RecentApplications.h"
+#include "AutomationOptions.h"
 #include <afxmt.h>
 #include <atomic>
 #include <memory>
@@ -40,6 +42,13 @@ public:
 	enum { IDD = IDD_Page1 };
 
 	CProfileCombo m_cfgls;
+	CProfileCombo m_configScope;
+	CModernButton m_manageChainGroups, m_newChain, m_renameChain, m_deleteChain, m_replaceExit;
+	CStatic m_chainConfigLabel;
+	std::vector<CString> m_scopeProfiles;
+	std::vector<CString> m_scopeGroups;
+	bool m_emptyChainGroup = false;
+	bool m_syncingScope = false;
 	CSoftCombo m_cbProxyType;
 	CSoftEdit     m_edit_HostName;
 	CSoftEdit     m_edit_Port;
@@ -73,6 +82,23 @@ public:
 	// of saved server profiles in order.
 	BOOL m_chainMode = FALSE;
 	std::vector<CString> m_chainHops;
+	std::vector<CString> m_chainNodes;
+	CString m_chainGroup;
+	std::vector<ChainProfileGroup> m_chainGroups;
+	void RefreshChainGroupCombo();
+	void SelectChainGroup(const CString& id);
+	void OnScopeDropdown();
+	void OnScopeSelected();
+	void OnScopeNameEdited();
+	void OnManageChainGroups();
+	void OnReplaceChainExit();
+	void OnChainGroupOperation(bool create, LPCTSTR groupId = nullptr, CWnd* owner = nullptr, CString* savedId = nullptr);
+	bool MoveSavedChain(const CString& profile, const CString& groupId);
+	void OnCopyChain();
+	void OnRenameProfile();
+	static constexpr UINT CopyChainCommandId = 0x2437;
+	void OnMoveChain();
+	void PickChainHop(int replace);
 	CChainRouteView m_chainView;
 	CModernButton m_btnChainAdd;
 	afx_msg void OnChainAdd();
@@ -98,10 +124,16 @@ public:
     int m_singleTestStage = PTS_WAITING;
 	CString m_chainConclusion;
 	// The current UI's route: the first hop in `first`; chain is empty for one server.
-	BOOL GetRoute(LPProxyInfo first, ProxyChain* chain);
+	BOOL GetRoute(LPProxyInfo first, ProxyChain* chain, ResolvedProxyChain* resolved = nullptr);
+	BOOL PrepareChainCore(const CString& name, const ResolvedProxyChain& route, LPProxyInfo proxy,
+		BOOL showErrors, BOOL hotSwitch);
+	static Vmess::ChainProbeRequest MakeChainProbe(const CString& name, ResolvedProxyChain route, bool download);
+	Vmess::LatencyProbeSession m_chainConnectionTest;
+	bool m_managedChainTesting = false;
+	afx_msg LRESULT OnManagedChainTestResult(WPARAM generation, LPARAM elapsed);
  afx_msg void OnNewProfile();
 	afx_msg void OnNewChainProfile();
-	void NewProfile(BOOL chain);
+	void NewProfile(BOOL chain, LPCTSTR explicitName = nullptr);
 	// Type tags and detail lines of the picker rows, and the edited profile's tag.
 	void RefreshProfileEntries();
 	void UpdateProfileTag();
@@ -203,7 +235,7 @@ private:
 	void UpdateTunWatch(bool enabled, const TunConflict::ActiveAdapter& adapter = {});
 	void CheckRunningTun();
 	bool RestartTunTransport(const CString& profile, const TunConflict::ActiveAdapter& adapter, bool vmess,
-		bool subscription, const Vmess::SessionEndpoint* endpoint = nullptr);
+		bool subscription, bool managedChain, const Vmess::SessionEndpoint* endpoint = nullptr);
 	afx_msg LRESULT OnTunRouteChanged(WPARAM generation, LPARAM fromFakeIp);
 	afx_msg LRESULT OnTunRecovered(WPARAM generation, LPARAM succeeded);
 	CProxyController m_proxyController;
@@ -211,6 +243,16 @@ private:
 	std::unique_ptr<Vmess::CoreManager> m_vmessCore;
 	BOOL m_runningVmess = FALSE;
 	BOOL m_runningSubscription = FALSE;
+	bool m_runningManagedChain = false;
+	bool m_runtimeChainUnavailable = false; // Guarded by m_runtimeLock.
+	CString m_runtimeChainFailure;
+	CString m_failedChainSource;
+	CString m_failedChainNode;
+	bool m_runtimeIsChain = false;
+	bool m_switchingChainTransport = false;
+	CfgProxyItem m_runningChainProfile{};
+	std::vector<ResolvedChainNode> m_runningChainNodes;
+	CString m_runningChainGroupName;
 	Vmess::SubscriptionConfig m_currentSubscription;
 	std::vector<Vmess::SubscriptionNode> m_currentSubNodes;
 	AsyncSnapshot<Vmess::SubscriptionRefreshResult> m_subRefreshQuery;
@@ -230,7 +272,9 @@ private:
 	std::atomic<bool> m_lastProxyFailureSevere{ false };
 	void SnapshotRunningConnectionDetails(bool isVmess, const Vmess::VmessNode* vmessNode,
 		bool isSubscription, const CString& subName, const Vmess::SubscriptionNode* subNode,
-		const ProxyInfo& proxyInfo, const ProxyChain& chain, const ProxySettingsInfo& settings);
+		const ProxyInfo& proxyInfo, const ProxyChain& chain, const ProxySettingsInfo& settings,
+		const ResolvedProxyChain* chainDetails = nullptr);
+	void RefreshRunningChain(const CString& source);
 	CString GetSelectedProtocolType() const;
 	void SelectProtocolType(const CString& type);
 	BOOL IsVmessSelected() const;
@@ -254,12 +298,13 @@ private:
 	void SetRuntimeDirty(BOOL dirty);
 	BOOL GetProxySettingsFromUi(LPProxySettingsInfo lpPSI);
 	BOOL ApplyRuntimeSettings();
+	bool CanApplyChainToHookedApps(BOOL showErrors);
 	CString GetCurrentProfileName();
 	BOOL SaveCurrentProfile(LPCTSTR profileName = NULL, bool refreshSubscription = true);
 	void SaveEditedProfile(bool apply);
 	void RestoreProfileSelection();
 	void ShowProfileNotice(LPCTSTR primary, LPCTSTR secondary, CStatusLabel::Tone tone);
-	BOOL RefreshProfileNames();
+	BOOL RefreshProfileNames(bool chainGroupOnly = false);
 	void SelectProfileFromDisk(const CString& name);
 	BOOL StartProxyTestPhase(const PRCClient& client, int phase,
 		LPCTSTR statusKey);
@@ -272,7 +317,14 @@ public:
 	BOOL GetSettings(OUT LPProxyInfo lpPI);
 	BOOL LoadProfileByName(LPCTSTR profileName);
 	BOOL SwitchToSavedProfile(LPCTSTR profileName, BOOL hotSwitchIfRunning, BOOL startIfStopped = FALSE);
+	enum class ChainHealth { Ready, Recovering, Unavailable };
+	ChainHealth GetRunningChainHealth(CString* reason = nullptr) const;
+	void RetryRunningChain();
+	void ReplaceUnavailableChainHop();
 	BOOL StartProxy(BOOL showErrors);
+	int StartAutomationProxy(const AutomationOptions& options);
+	bool ChooseFixedProxy(LaunchProxyTarget& target);
+	CString RunningProxyLabel() const;
 	BOOL StartProxyFromUi();
 	BOOL StopProxy();
 	BOOL IsProxyRunning() const;
@@ -297,6 +349,7 @@ public:
 	BOOL SetTimezoneForProfile(LPCTSTR profileName, int mode, LPCTSTR manualKey);
 	CString GetRunningTimezoneNode() const { return m_timezoneCoreRouteRevision; }
 	BOOL GetRuntimeTimezoneRoute(ProxyInfo& proxy, ProxyChain& chain, ULONGLONG& revision) const;
+	BOOL GetRunningChainExit(CString& chainName, CString& exitNode) const;
 	BOOL SetRuntimeTimezonePayload(const ProxyTimezonePayload& payload);
 	void ResetRuntimeTimezoneForRouteChange();
 	CString GetSelectedProfileSummary();
@@ -316,6 +369,12 @@ public:
 	void SetCustomGroupName(const CString& name);
 	BOOL ClassifyProfile(LPCTSTR profileName, bool& outIsDirect, bool& outIsSubscription, bool& outIsCustom, CString& outTypeTag) const;
 	void GetCustomProfiles(std::vector<CustomProfileEntry>& outEntries) const;
+	void GetChainGroups(std::vector<ChainProfileGroup>& groups) const;
+	void GetChainGroupMembers(const CString& group, std::vector<CString>& profiles) const;
+	CString DescribeSavedChain(const CString& profile) const;
+	bool GetProfileChainGroup(LPCTSTR profile, CString& group) const;
+	BOOL TryRememberedChain(const ChainProfileGroup& group);
+	Vmess::ChainProbeRequest GetChainProbeRequest(const CString& profile, bool download) const;
 	BOOL GetSubscriptionNodesForProfile(LPCTSTR profileName, std::vector<Vmess::SubscriptionNode>& outNodes, CString& outSelectedNode) const;
 	BOOL SwitchSubscriptionNode(LPCTSTR profileName, LPCTSTR nodeName, BOOL startIfStopped);
 	BOOL GetSubscriptionProbeInfo(LPCTSTR profileName, std::string& outCachePathUtf8, uint16_t& outLiveApiPort, std::string& outLiveApiSecret) const;
@@ -331,6 +390,8 @@ public:
 
 	//重载IProxySettings的成员函数////////////////////////////////////////////
 	BOOL GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI);
+	BOOL GetTcpProxyRoute(const LPPRCClient client, LPProxyInfo proxy, LPProxySettingsInfo settings,
+		LPProxyInfo chain, INT capacity, INT* count) override;
 	BOOL GetProxySettings(LPProxySettingsInfo lpPSI);
 	BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload);
 	DWORD GetProxyLanguage() override;
@@ -409,6 +470,8 @@ public:
 	afx_msg void OnCopyProfile();
 	afx_msg void OnPasteProfile();
 	void UILoadCfg(CfgProxyItem *item);
+	BOOL SelectSavedProfile(CfgProxyItem& item);
+	void RememberUnifiedProxy();
 	void UIGetCfg(CfgProxyItem *item);
 	afx_msg void OnCbnSelchangeComboCfgs();
 	afx_msg void OnCbnDropdownComboCfgs();

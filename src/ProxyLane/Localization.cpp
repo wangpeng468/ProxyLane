@@ -252,6 +252,7 @@ void Localization::ApplyDialog(CWnd* dialog, UINT dialogId)
 		{ IDC_STATIC_PAGE_TITLE, _T("page5.title") }, { IDC_STATIC_PAGE_SUBTITLE, _T("page5.subtitle") },
 		{ IDC_STATIC_ABOUT_VERSION, _T("page5.version") }, { IDC_STATIC_ABOUT_TAGLINE, _T("page5.tagline") },
 		{ IDC_STATIC_OPEN_SOURCE_GROUP, _T("page5.open_source") }, { IDC_STATIC_PROJECT_LABEL, _T("page5.project") },
+		{ IDC_STATIC_UPSTREAM_LABEL, _T("page5.upstream") }, { IDC_STATIC_FORK_AUTHOR_LABEL, _T("page5.fork_author") },
 		{ IDC_STATIC_LANGUAGE_LABEL, _T("page5.language") }
 	};
 	if (dialogId == IDD_Page1) ApplyControls(dialog, page1, _countof(page1));

@@ -354,7 +354,10 @@ void CChainRouteView::Paint() {
         Line(dc, del.CenterPoint() + CPoint(-S(3), -S(3)), del.CenterPoint() + CPoint(S(3), S(3)), action, max(1, S(1)));
         Line(dc, del.CenterPoint() + CPoint(S(3), -S(3)), del.CenterPoint() + CPoint(-S(3), S(3)), action, max(1, S(1)));
         CFont* normal = dc.SelectObject(&m_smallFont); dc.SetTextColor(UiTheme::TextSecondary());
-        CRect protocol(grip.right, r.top + S(2), del.left, r.top + S(23)); dc.DrawText(n.protocol, protocol, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        const auto role = i == 0 ? L"chain.hop_entry" : i == Count() - 1 ? L"chain.hop_exit" : L"chain.hop_relay";
+        const CString heading = n.protocol.IsEmpty() ? Localization::Get(role) : Localization::Get(role) + L" · " + n.protocol;
+        CRect protocol(grip.right, r.top + S(2), del.left, r.top + S(23));
+        dc.DrawText(heading, protocol, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         dc.SelectObject(normal); dc.SetTextColor(UiTheme::TextPrimary());
         TEXTMETRIC metrics = {}; dc.GetTextMetrics(&metrics);
         const int nameY = r.top + S(23), lineH = metrics.tmHeight;

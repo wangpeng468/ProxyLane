@@ -19,7 +19,8 @@ IMPLEMENT_DYNAMIC(CPage5, CModernDialog)
 
 namespace
 {
-	LPCTSTR kProjectUrl = _T("https://github.com/threatexpert/ProxyLane");
+	LPCTSTR kProjectUrl = _T("https://github.com/wangpeng468/ProxyLane");
+	LPCTSTR kUpstreamUrl = _T("https://github.com/threatexpert/ProxyLane");
 }
 
 CPage5::CPage5(CWnd* parent)
@@ -62,6 +63,7 @@ BOOL CPage5::OnInitDialog()
 	if (projectLink && m_projectTooltip.Create(this, TTS_ALWAYSTIP | TTS_NOPREFIX))
 	{
 		m_projectTooltip.AddTool(projectLink, kProjectUrl);
+		m_projectTooltip.AddTool(GetDlgItem(IDC_LINK_UPSTREAM), kUpstreamUrl);
 		m_projectTooltip.SetMaxTipWidth(UiTheme::ScaleForWindow(m_hWnd, 360));
 		m_projectTooltip.Activate(TRUE);
 	}
@@ -140,6 +142,8 @@ BEGIN_MESSAGE_MAP(CPage5, CModernDialog)
 	ON_WM_SIZE()
 	ON_NOTIFY(NM_CLICK, IDC_LINK_PROJECT, &CPage5::OnProjectLink)
 	ON_NOTIFY(NM_RETURN, IDC_LINK_PROJECT, &CPage5::OnProjectLink)
+	ON_NOTIFY(NM_CLICK, IDC_LINK_UPSTREAM, &CPage5::OnProjectLink)
+	ON_NOTIFY(NM_RETURN, IDC_LINK_UPSTREAM, &CPage5::OnProjectLink)
  ON_NOTIFY(NM_CLICK, 0x2529, &CPage5::OnDownloadLink)
  ON_NOTIFY(NM_RETURN, 0x2529, &CPage5::OnDownloadLink)
  ON_NOTIFY(NM_CLICK, 0x2524, &CPage5::OnUpdateLink)
@@ -197,7 +201,7 @@ void CPage5::OnLanguageChanged()
 
 void CPage5::OnProjectLink(NMHDR* notifyHeader, LRESULT* result)
 {
-	LPCTSTR url = kProjectUrl;
+	LPCTSTR url = notifyHeader && notifyHeader->idFrom == IDC_LINK_UPSTREAM ? kUpstreamUrl : kProjectUrl;
 	if (notifyHeader)
 	{
 		const NMLINK* link = reinterpret_cast<const NMLINK*>(notifyHeader);
@@ -260,6 +264,8 @@ BOOL CPage5::UsesSecondaryText(UINT controlId) const
 	case IDC_STATIC_ABOUT_VERSION:
 	case IDC_STATIC_ABOUT_TAGLINE:
 	case IDC_STATIC_PROJECT_LABEL:
+	case IDC_STATIC_UPSTREAM_LABEL:
+	case IDC_STATIC_FORK_AUTHOR_LABEL:
 	case IDC_ABOUT_COPYRIGHT:
 		return TRUE;
 	}
@@ -349,13 +355,25 @@ void CPage5::LayoutAboutPage()
  m_updateInfo.ShowWindow(updateH ? SW_SHOWNA : SW_HIDE);
  if (updateH) { place(0x2524, x + pad, y, inner, updateH); y += updateH + S(4); }
  CClientDC linkDc(this); CFont* oldLinkFont = linkDc.SelectObject(&m_uiFont);
- CString projectLabel; GetDlgItemText(IDC_STATIC_PROJECT_LABEL, projectLabel);
- const int labelW = max(linkDc.GetTextExtent(projectLabel).cx, linkDc.GetTextExtent(Localization::Get(L"page5.download_site")).cx) + S(12);
+ const UINT rows[][2] = {
+  { IDC_STATIC_PROJECT_LABEL, IDC_LINK_PROJECT },
+  { IDC_STATIC_UPSTREAM_LABEL, IDC_LINK_UPSTREAM },
+  { IDC_STATIC_FORK_AUTHOR_LABEL, IDC_STATIC_FORK_AUTHOR },
+  { 0x2528, 0x2529 }
+ };
+ int labelW = 0;
+ for (const auto& row : rows) {
+  CString label; GetDlgItemText(row[0], label);
+  labelW = max(labelW, linkDc.GetTextExtent(label).cx);
+ }
  linkDc.SelectObject(oldLinkFont);
- place(IDC_STATIC_PROJECT_LABEL, x + pad, y + S(2), labelW, S(20));
- place(IDC_LINK_PROJECT, x + pad + labelW, y, inner - labelW, S(22)); y += S(24);
- place(0x2528, x + pad, y + S(2), labelW, S(20));
- place(0x2529, x + pad + labelW, y, inner - labelW, S(22)); y += S(24);
+ labelW += S(12);
+ for (const auto& row : rows) {
+  place(row[0], x + pad, y + S(2), labelW, S(20));
+  const int valueY = row[1] == IDC_STATIC_FORK_AUTHOR ? y + S(2) : y;
+  place(row[1], x + pad + labelW, valueY, inner - labelW, S(22));
+  y += S(24);
+ }
  place(IDC_ABOUT_COPYRIGHT, x + pad, y, inner, S(20)); y += S(28);
  GetDlgItem(IDC_STATIC_OPEN_SOURCE_GROUP)->ShowWindow(SW_SHOWNA);
  place(IDC_STATIC_OPEN_SOURCE_GROUP, x, cardTop, width, y - cardTop);
@@ -432,6 +450,8 @@ void CPage5::OnSettingsAction(UINT id)
  case 1: SwitchStorage(); break;
  case 2: page->OnImportAllConfig(); break;
  case 3: {
+  if (MessageBox(Localization::Get(L"experience.export_warning"), Localization::Get(L"settings.export"),
+   MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) break;
   if (page->HasUnsavedProfileChanges()) {
    int answer = MessageBox(Localization::Get(L"settings.export_draft"), Localization::Get(L"settings.export"), MB_YESNOCANCEL | MB_ICONQUESTION);
    if (answer == IDCANCEL || (answer == IDYES && !page->SavePendingProfile())) break;

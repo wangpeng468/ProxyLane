@@ -62,7 +62,8 @@ public:
     bool Start(
         const std::wstring& exePath,
         const std::wstring& runtimeDir,
-        const std::wstring& configFilePath);
+        const std::wstring& configFilePath,
+        const std::wstring& safePaths = {});
 
     // Starts an arbitrary command line (primarily for unit tests with stub processes).
     // When safePaths is non-empty, injects SAFE_PATHS=<safePaths> into the child environment.

@@ -16,6 +16,7 @@
   <ItemGroup>
     <ClCompile Include="LaunchShortcutTests.cpp" />
     <ClCompile Include="..\src\ProxyLane\LaunchShortcut.cpp" />
+    <ClCompile Include="..\src\ProxyLane\AppProxyBinding.cpp" />
     <ClCompile Include="..\src\ProxyLane\AutomationOptions.cpp" />
     <ClCompile Include="..\src\ProxyLane\InstalledApplications.cpp" />
     <ClCompile Include="..\src\ProxyLane\RecentApplications.cpp" />
@@ -25,6 +26,16 @@
     <ClCompile Include="..\src\ProxyLane\ConfigStorage.cpp" />
     <ClCompile Include="..\src\ProxyLane\Base64.cpp" />
     <ClCompile Include="..\src\ProxyLane\Localization.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\VmessConfig.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\CoreCrypto.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\CoreSidecar.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\MihomoApi.cpp" />
+    <ClCompile Include="..\src\ProxyLane\vmess\SubscriptionStore.cpp"><PreprocessorDefinitions>YAML_DECLARE_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <ClCompile Include="..\third_party\libyaml\src\api.c;..\third_party\libyaml\src\loader.c;..\third_party\libyaml\src\parser.c;..\third_party\libyaml\src\reader.c;..\third_party\libyaml\src\scanner.c">
+      <PreprocessorDefinitions>HAVE_CONFIG_H;YAML_DECLARE_STATIC;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\third_party\libyaml\include;$(ProjectDir)..\third_party\libyaml\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+    </ClCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
