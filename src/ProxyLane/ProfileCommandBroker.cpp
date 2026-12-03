@@ -13,6 +13,7 @@ namespace
 	const DWORD kWaitCommandVersion = 4;
 	const DWORD kShellCommandVersion = 5;
 	const DWORD kRouteCommandVersion = 6;
+	const DWORD kFixedOperationVersion = 8;
 	const DWORD kMaxCommandBytes = 60 * 1024;
 	const DWORD kMaxProfileChars = 255;
 	const DWORD kMaxTargetChars = 32767;
@@ -291,6 +292,7 @@ namespace
 		header.version = options.waitExit ? kWaitCommandVersion : (extended ? kCommandVersion : 1);
 		if (options.literalArguments || options.showWindow != -1) header.version = kShellCommandVersion;
 		if (options.proxyMode != LaunchProxyMode::Named) header.version = kRouteCommandVersion;
+		if (options.fixedOperation != FixedProxyOperation::None) header.version = kFixedOperationVersion;
 		header.argumentCount = static_cast<DWORD>(options.targetArguments.size());
 		bytes.resize(sizeof(header));
 		if (!AppendString(bytes, options.profileName, kMaxProfileChars) ||
@@ -316,13 +318,20 @@ namespace
 			AppendDword(bytes, (options.waitExit ? 1 : 0) | (options.literalArguments ? 2 : 0));
 			AppendDword(bytes, static_cast<DWORD>(options.showWindow));
 		}
-		if (header.version == kRouteCommandVersion)
+		if (header.version >= kRouteCommandVersion)
 		{
 			AppendDword(bytes, static_cast<DWORD>(options.proxyMode));
 			if (!AppendString(bytes, options.proxyTarget.profileId, 32) ||
 				!AppendString(bytes, options.proxyTarget.subscriptionId, 64) ||
 				!AppendString(bytes, options.proxyTarget.node, kMaxTargetChars) ||
 				!AppendString(bytes, options.recentProfileId, 32)) return FALSE;
+		}
+		if (header.version == kFixedOperationVersion)
+		{
+			AppendDword(bytes, static_cast<DWORD>(options.fixedOperation));
+			if (!AppendString(bytes, options.fixedTarget.profileId, 32) ||
+				!AppendString(bytes, options.fixedTarget.subscriptionId, 64) ||
+				!AppendString(bytes, options.fixedTarget.node, kMaxTargetChars)) return FALSE;
 		}
 		header.totalBytes = static_cast<DWORD>(bytes.size());
 		header.profileChars = static_cast<DWORD>(options.profileName.GetLength());
@@ -340,7 +349,8 @@ namespace
 			return FALSE;
 		CommandHeader header;
 		memcpy(&header, bytes, sizeof(header));
-		if (header.magic != kCommandMagic || (header.version != 1 && (header.version < kCommandVersion || header.version > kRouteCommandVersion)) ||
+		if (header.magic != kCommandMagic || (header.version != 1 && header.version != kFixedOperationVersion &&
+			(header.version < kCommandVersion || header.version > kRouteCommandVersion)) ||
 			header.totalBytes != byteCount || byteCount > kMaxCommandBytes ||
 			header.argumentCount > kMaxArguments)
 		{
@@ -383,7 +393,7 @@ namespace
 			options.literalArguments = (flags & 2) != 0;
 			options.showWindow = static_cast<int>(show);
 		}
-		if (header.version == kRouteCommandVersion)
+		if (header.version >= kRouteCommandVersion)
 		{
 			DWORD mode;
 			if (!ReadDword(cursor, end, mode) ||
@@ -399,6 +409,17 @@ namespace
 			if (options.proxyMode == LaunchProxyMode::Fixed ? !options.proxyTarget.IsValid() :
 				!options.proxyTarget.profileId.IsEmpty() || !options.proxyTarget.subscriptionId.IsEmpty() ||
 				!options.proxyTarget.node.IsEmpty()) return FALSE;
+		}
+		if (header.version == kFixedOperationVersion)
+		{
+			DWORD operation;
+			if (!ReadDword(cursor, end, operation) || (operation != static_cast<DWORD>(FixedProxyOperation::Query) &&
+				operation != static_cast<DWORD>(FixedProxyOperation::Change)) || options.shortcut || options.elevated ||
+				options.targetPath.IsEmpty() || !ReadString(cursor, end, options.fixedTarget.profileId, 32) ||
+				!ReadString(cursor, end, options.fixedTarget.subscriptionId, 64) ||
+				!ReadString(cursor, end, options.fixedTarget.node, kMaxTargetChars)) return FALSE;
+			options.fixedOperation = static_cast<FixedProxyOperation>(operation);
+			if (options.fixedOperation == FixedProxyOperation::Change && !options.fixedTarget.IsValid()) return FALSE;
 		}
 		options.enabled = TRUE;
 		return cursor == end;
@@ -590,12 +611,6 @@ ProfileCommandForwardResult CProfileCommandBroker::Forward(
 	exitCode = response.header.exitCode;
 	process = response.process;
 	return PROFILE_COMMAND_HANDLED;
-}
-
-CString CProfileCommandBroker::RuntimeDirectoryKey(const AutomationOptions& options)
-{
-	CString pipe, mutex;
-	return BuildProfileObjectNames(AutomationCommandKey(options), pipe, mutex) ? pipe.Right(32) : CString();
 }
 
 BOOL CProfileCommandBroker::AcquireLaunchGate(LPCTSTR profileName)

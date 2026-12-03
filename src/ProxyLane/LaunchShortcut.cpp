@@ -117,7 +117,8 @@ LaunchShortcut::DecodeResult LaunchShortcut::Decode(const InstalledApplications:
     if (resolved.IsPackaged() || !IsProxyLaneExecutable(resolved.path)) return NotManaged;
     CString error;
     if (!ParseAutomationOptions(QuoteCommandLineArgument(resolved.path) + L" " + resolved.arguments, options, error) ||
-        !options.enabled || options.showHelp || !options.bootstrapEventName.IsEmpty()) return Invalid;
+        !options.enabled || options.showHelp || !options.bootstrapEventName.IsEmpty() ||
+        options.fixedOperation != FixedProxyOperation::None) return Invalid;
     target = InstalledApplications::Application();
     if (options.packaged) target.aumid = options.targetPath;
     else target.path = options.targetPath;

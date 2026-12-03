@@ -115,7 +115,7 @@ private:
     std::atomic<bool> m_cancelled{ false };
     std::mutex m_procMutex;
     HANDLE m_ephemeralProcess = NULL;
-    HANDLE m_chainCancel = NULL;
+    HANDLE m_cancelEvent = NULL;
     std::thread m_worker;
 };
 

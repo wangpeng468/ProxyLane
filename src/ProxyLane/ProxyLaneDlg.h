@@ -64,8 +64,9 @@ protected:
 	CString BuildTaskbarTooltip() const;
 	HICON GetTaskbarIcon() const;
 	void UpdateTaskbarIcon();
-	void ShowTaskbarMenu();
-	void StartProxyFromTaskbarProfile(LPCTSTR profileName);
+	void ShowProxyMenu(HWND badge = NULL, HWND target = NULL, const POINT* anchor = NULL);
+	bool GetOtherUnifiedApps(DWORD pid, ULONGLONG created, CString& names);
+	BOOL StartProxyFromTaskbarProfile(LPCTSTR profileName);
 	void ShowAndActivate();
 	void LayoutMainContent();
 	afx_msg void OnTunStop();

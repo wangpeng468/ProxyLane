@@ -319,10 +319,12 @@ BOOL CPRCPipeClient::PRCGetProxySettingsInfo(LPProxySettingsInfo lpPSI)
 	PRCPipeDataHead hdr;
 
 	hdr.action = PRCPD_GET_SETTINGS_INFO;
-	hdr.flag = 0;
-	hdr.dataSize = sizeof(*lpPSI);
+	hdr.flag = 1;
+	// For this header-only request the size field carries the PID on systems
+	// that cannot report the named-pipe peer. Older receivers ignore it.
+	hdr.dataSize = GetCurrentProcessId();
 
-	if(!WritePipe(&hdr, sizeof(hdr)))
+	if (!WritePipe(&hdr, sizeof(hdr)))
 		return FALSE;
 
 	if(!ReadPipe(&hdr, sizeof(hdr)))
@@ -338,14 +340,14 @@ BOOL CPRCPipeClient::PRCGetProxySettingsInfo(LPProxySettingsInfo lpPSI)
 }
 
 
-BOOL CPRCPipeClient::PRCShouldInjectNewProcess(LPHookNewProcessInfo lphnpi, bool recordOnly, bool queryOnly, bool* replied)
+BOOL CPRCPipeClient::PRCShouldInjectNewProcess(LPHookNewProcessInfo lphnpi, bool recordOnly, bool queryOnly, bool* replied, bool fixedLaunch)
 {
 	if (replied) *replied = false;
 	PRCPipeDataHead hdr;
     const HookProcessCreationNotice notice = MakeProcessCreationNotice(*lphnpi);
 
 	hdr.action = PRCPD_SHOULD_INJECT_NEW_PROCESS;
-	hdr.flag = queryOnly ? 2 : (recordOnly ? 1 : 0);
+	hdr.flag = fixedLaunch ? 3 : queryOnly ? 2 : (recordOnly ? 1 : 0);
 	hdr.dataSize = sizeof(notice);
 
 	if(!WritePipe(&hdr, sizeof(hdr)))

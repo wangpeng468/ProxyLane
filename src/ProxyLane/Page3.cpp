@@ -1062,7 +1062,8 @@ static AppLaunchResult LaunchElevatedAndProxy(
 	LPCTSTR commandLine,
 	LPCTSTR workingDirectory,
 	DWORD& launchedPid,
-	ULONGLONG& launchedTime)
+	ULONGLONG& launchedTime,
+	bool fixedRoute)
 {
 	launchedPid = 0;
 	launchedTime = 0;
@@ -1147,6 +1148,7 @@ static AppLaunchResult LaunchElevatedAndProxy(
 	header.commandLineBytes = static_cast<DWORD>(utf8Fields[1].size());
 	header.workingDirectoryBytes = static_cast<DWORD>(utf8Fields[2].size());
 	header.pipeNameBytes = static_cast<DWORD>(pipeNameLength);
+	header.flags = fixedRoute ? PROXYLANE_ELEVATED_FIXED_ROUTE : 0;
 
 	std::vector<BYTE> wireRequest(wireSize);
 	size_t wireOffset = 0;
@@ -2381,6 +2383,13 @@ void CPage3::ReloadRecentApplications(BOOL force)
 			const CString label = binding == AppProxyBinding::Lookup::Found ? AppProxyBinding::Description(target) : CString();
 			tile.fixedProxy = Localization::Get(L"app_proxy.fixed") + L" · " +
 				(label.IsEmpty() ? Localization::Get(L"app_proxy.invalid_target") : label);
+			AutomationOptions app;
+			app.packaged = m_recentEntries[i].app.IsPackaged();
+			app.targetPath = app.packaged ? m_recentEntries[i].app.aumid : m_recentEntries[i].app.path;
+			std::vector<ProcessActions::TerminationTarget> running;
+			if (FindRunningApp(app, running) && std::any_of(running.begin(), running.end(), [&](const auto& process) {
+				return !g_MainTab->GetPage1()->MatchesRuntimeRoute(process.pid, process.creationTime, &target);
+			})) tile.tip += L"\r\n" + Localization::Get(L"app_proxy.pending_running");
 		}
 		else
 			tile.tip += L"\r\n" + Localization::Get(L"app_proxy.follow");
@@ -2444,6 +2453,81 @@ LRESULT CPage3::OnLaunchPanelShortcut(WPARAM, LPARAM parameter)
 	return 0;
 }
 
+static bool MatchesPackagedProcess(HANDLE process, const CString& app)
+{
+	using ReadAumid = LONG (WINAPI*)(HANDLE, UINT32*, PWSTR);
+	static const auto read = reinterpret_cast<ReadAumid>(GetProcAddress(
+		GetModuleHandleW(L"kernel32.dll"), "GetApplicationUserModelId"));
+	WCHAR name[MAX_PATH];
+	UINT32 size = _countof(name);
+	return read && read(process, &size, name) == ERROR_SUCCESS && app.CompareNoCase(name) == 0;
+}
+
+BOOL CPage3::FindRunningApp(const AutomationOptions& options, std::vector<ProcessActions::TerminationTarget>& targets)
+{
+	targets.clear();
+	if (!g_MainTab || !g_GlobalProxy) return TRUE;
+	std::vector<_myPROCESSINFO> hooked;
+	if (!GetRunningHookedProcesses(hooked)) return FALSE;
+	if (hooked.empty()) return TRUE;
+	ProxyProcessIdentity::Snapshot snapshot;
+	if (!ProxyProcessIdentity::QuerySnapshot(snapshot)) return FALSE;
+	std::map<DWORD, ULONGLONG> remaining;
+	for (const auto& process : hooked)
+	{
+		const auto time = snapshot.creationTimes.find(process.pid);
+		if (time == snapshot.creationTimes.end() || time->second != process.startTimeValue) continue;
+		bool matches = options.targetPath.CompareNoCase(process.propath) == 0;
+		if (options.packaged)
+		{
+			ProcessCommandLine::Handle handle(OpenProcess(0x1000, FALSE, process.pid));
+			matches = handle.value && ProcessActions::CreationTime(handle.value) == process.startTimeValue &&
+				MatchesPackagedProcess(handle.value, options.targetPath);
+		}
+		if (matches) targets.push_back({ process.pid, process.startTimeValue });
+		else remaining.emplace(process.pid, process.startTimeValue);
+	}
+	// Follow only descendants confirmed by this instance's registry and by the same process lifetimes.
+	for (size_t index = 0; index < targets.size(); ++index)
+	{
+		const auto parent = targets[index];
+		for (const auto& child : snapshot.processes)
+		{
+			if (child.parentPid != parent.pid || child.creationTime < parent.creationTime) continue;
+			const auto live = remaining.find(child.pid);
+			if (live == remaining.end()) continue;
+			targets.push_back({ live->first, live->second });
+			remaining.erase(live);
+		}
+	}
+	return TRUE;
+}
+
+int CPage3::FixedProxyCommand(const AutomationOptions& options, AutomationProcessIdentity& process)
+{
+	auto* settings = g_MainTab->GetPage1();
+	std::vector<ProcessActions::TerminationTarget> targets;
+	if (!FindRunningApp(options, targets)) return AUTOMATION_EXIT_TARGET_INVALID;
+	if (options.fixedOperation == FixedProxyOperation::Query)
+	{
+		if (!targets.empty()) SetAutomationProcessIdentity(&process, targets.front().pid, targets.front().creationTime);
+		return AUTOMATION_EXIT_SUCCESS;
+	}
+	if (options.fixedOperation != FixedProxyOperation::Change) return AUTOMATION_EXIT_INVALID_COMMAND_LINE;
+	const auto usesUnified = [&](const ProcessActions::TerminationTarget& target) {
+		return settings->MatchesRuntimeRoute(target.pid, target.creationTime, nullptr);
+	};
+	if (std::any_of(targets.begin(), targets.end(), [&](const auto& target) { return !usesUnified(target); }))
+		targets.erase(std::remove_if(targets.begin(), targets.end(), usesUnified), targets.end());
+	std::vector<std::pair<DWORD, ULONGLONG>> processes;
+	for (const auto& target : targets) processes.emplace_back(target.pid, target.creationTime);
+	InstalledApplications::Application application;
+	if (options.packaged) application.aumid = options.targetPath;
+	else application.path = options.targetPath;
+	return settings->ChangeFixedRuntimeRoute(options.fixedTarget, processes, application)
+		? AUTOMATION_EXIT_SUCCESS : AUTOMATION_EXIT_PROXY_START_FAILED;
+}
+
 LRESULT CPage3::OnLaunchPanelBinding(WPARAM remove, LPARAM parameter)
 {
 	if (!g_MainTab || m_recentLaunching || !parameter) return 0;
@@ -2453,14 +2537,114 @@ LRESULT CPage3::OnLaunchPanelBinding(WPARAM remove, LPARAM parameter)
 	if (entry == m_recentEntries.end()) return 0;
 	InstalledApplications::Application app;
 	if (!RecentApplications::Resolve(*entry, app)) app = entry->app;
-	LaunchProxyTarget target;
-	if (!remove)
+	InstalledApplications::Application original;
+	AutomationOptions decoded;
+	if (LaunchShortcut::Decode(app, original, decoded) == LaunchShortcut::Decoded) app = original;
+	RecentApplications::Entry launchEntry = *entry;
+	launchEntry.app = app;
+	const CString title = Localization::Get(L"app_proxy.fixed");
+	if (remove)
 	{
-		AppProxyBinding::Read(app, target);
-		if (!g_MainTab->GetPage1()->ChooseFixedProxy(target)) return 0;
+		if (!AppProxyBinding::Save(app, nullptr))
+			MessageBox(Localization::Get(L"app_proxy.save_failed"), title, MB_OK | MB_ICONWARNING);
+		ReloadRecentApplications(TRUE);
+		return 0;
 	}
-	if (!AppProxyBinding::Save(app, remove ? nullptr : &target))
-		MessageBox(Localization::Get(L"app_proxy.save_failed"), Localization::Get(L"app_proxy.fixed"), MB_OK | MB_ICONWARNING);
+
+	LaunchProxyTarget previous;
+	std::vector<LaunchProxyTarget> remembered;
+	const auto binding = AppProxyBinding::Read(app, previous, &remembered);
+	const bool changing = binding != AppProxyBinding::Lookup::Missing;
+	AutomationOptions source;
+	source.packaged = app.IsPackaged();
+	source.targetPath = source.packaged ? app.aumid : app.path;
+	source.proxyMode = LaunchProxyMode::Unified;
+	source.fixedOperation = FixedProxyOperation::Query;
+	CProfileCommandBroker broker;
+	const auto local = [](const AutomationOptions& options) { return options.proxyMode == LaunchProxyMode::Unified; };
+	const auto run = [&](const AutomationOptions& options, AutomationProcessIdentity& process) {
+		process = {};
+		if (local(options)) return FixedProxyCommand(options, process);
+		int code;
+		const auto result = broker.Forward(options, code, process);
+		return result == PROFILE_COMMAND_NOT_FOUND && options.fixedOperation == FixedProxyOperation::Query
+			? static_cast<int>(AUTOMATION_EXIT_SUCCESS) : code;
+	};
+	const auto showError = [&](LPCTSTR key) { MessageBox(Localization::Get(key), title, MB_OK | MB_ICONWARNING); };
+	if (previous.IsValid()) remembered.push_back(previous);
+	std::vector<AutomationOptions> runningOwners;
+	std::set<CString> checked;
+	AutomationProcessIdentity running = {};
+	for (const auto& target : remembered)
+	{
+		auto owner = source;
+		owner.proxyTarget = target;
+		owner.proxyMode = target.IsValid() ? LaunchProxyMode::Fixed : LaunchProxyMode::Unified;
+		if (!checked.insert(AutomationCommandKey(owner)).second) continue;
+		if (run(owner, running) != AUTOMATION_EXIT_SUCCESS) { showError(L"app_proxy.rebind_failed"); return 0; }
+		if (running.pid) runningOwners.push_back(owner);
+	}
+	if (checked.insert(AutomationCommandKey(source)).second)
+	{
+		if (run(source, running) != AUTOMATION_EXIT_SUCCESS) { showError(L"app_proxy.rebind_failed"); return 0; }
+		if (running.pid) runningOwners.push_back(source);
+	}
+	const bool hotChange = changing && !runningOwners.empty();
+	const bool offerRestart = !changing && !runningOwners.empty() && local(source);
+	const CString notice = hotChange ? Localization::Get(L"app_proxy.change_running") :
+		(!runningOwners.empty() ? Localization::Get(L"app_proxy.pending_running") : CString());
+	LaunchProxyTarget target = previous;
+	bool restart = false;
+	if (!g_MainTab->GetPage1()->ChooseFixedProxy(target, notice, offerRestart ? &restart : nullptr)) return 0;
+	if (restart && MessageBox(Localization::Get(L"app_proxy.confirm_restart"), title,
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 0;
+	std::shared_ptr<FixedRuntimeRoute> restartRoute;
+	if (restart && g_MainTab->GetPage1()->PrepareFixedRuntimeRoute(target, restartRoute) != AUTOMATION_EXIT_SUCCESS)
+	{ showError(L"app_proxy.restart_failed"); return 0; }
+	std::vector<LaunchProxyTarget> liveOwners;
+	if (hotChange)
+		for (const auto& owner : runningOwners) liveOwners.push_back(owner.proxyTarget);
+	if (!AppProxyBinding::Save(app, &target, liveOwners)) { showError(L"app_proxy.save_failed"); return 0; }
+	if (hotChange)
+	{
+		size_t switched = 0;
+		for (auto& owner : runningOwners)
+		{
+			owner.fixedOperation = FixedProxyOperation::Change;
+			owner.fixedTarget = target;
+			if (run(owner, running) != AUTOMATION_EXIT_SUCCESS) break;
+			++switched;
+		}
+		if (switched != runningOwners.size())
+		{
+			if (previous.IsValid())
+				for (size_t index = 0; index < switched; ++index)
+				{
+					runningOwners[index].fixedTarget = previous;
+					run(runningOwners[index], running);
+				}
+			if (!AppProxyBinding::Save(app, previous.IsValid() ? &previous : nullptr, liveOwners))
+				showError(L"app_proxy.save_failed");
+			showError(L"app_proxy.rebind_failed");
+		}
+	}
+	else if (restart)
+	{
+		std::vector<ProcessActions::TerminationTarget> targets;
+		if (!FindRunningApp(source, targets)) showError(L"app_proxy.restart_failed");
+		else
+		{
+			const auto errors = ProcessActions::TerminateExactProcesses(targets);
+			if (std::any_of(errors.begin(), errors.end(), [](DWORD value) { return value != ERROR_SUCCESS; }))
+				showError(L"app_proxy.restart_failed");
+			else
+			{
+				const auto result = LaunchRecentApplication(launchEntry, restartRoute);
+				if (result != APP_LAUNCH_SUCCESS && result != APP_LAUNCH_FORWARDED)
+					showError(L"app_proxy.restart_failed");
+			}
+		}
+	}
 	ReloadRecentApplications(TRUE);
 	return 0;
 }
@@ -2663,7 +2847,7 @@ void CPage3::PickApplicationToLaunch(bool returnToHooked)
 }
 
 AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications::Application& app,
-	AppLaunchElevationMode elevationMode, const RecentApplications::Entry* saved)
+	AppLaunchElevationMode elevationMode, const RecentApplications::Entry* saved, const std::shared_ptr<FixedRuntimeRoute>& route)
 {
 	m_launchInjectionError = ERROR_SUCCESS;
 	CPage1* settings = g_MainTab ? g_MainTab->GetPage1() : NULL;
@@ -2680,7 +2864,11 @@ AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications
 	{
 		shortcutOptions.shortcut = TRUE;
 		shortcutOptions.elevated = shortcutOptions.elevated || elevationMode == APP_LAUNCH_ELEVATION_FORCE_ADMIN;
-		return LaunchShortcut::Start(shortcutOptions) ? APP_LAUNCH_FORWARDED : APP_LAUNCH_CREATE_PROCESS_FAILED;
+		if (shortcutOptions.proxyMode == LaunchProxyMode::Fixed)
+			return LaunchAutomationApplication(shortcutOptions);
+		const int proxyResult = settings->StartAutomationProxy(shortcutOptions);
+		return proxyResult == AUTOMATION_EXIT_SUCCESS ? LaunchAutomationApplication(shortcutOptions) :
+			APP_LAUNCH_PROXY_START_FAILED;
 	}
 	if (shortcutState == LaunchShortcut::NotManaged)
 	{
@@ -2691,20 +2879,18 @@ AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications
 			MessageBox(Localization::Get(L"app_proxy.invalid_target"), Localization::Get(L"app_proxy.fixed"), MB_OK | MB_ICONWARNING);
 			return APP_LAUNCH_CANCELLED;
 		}
-		if (binding == AppProxyBinding::Lookup::Found || theApp.IsFixedProxyHost())
+		if (binding == AppProxyBinding::Lookup::Found)
 		{
-			options.proxyMode = binding == AppProxyBinding::Lookup::Found ? LaunchProxyMode::Fixed : LaunchProxyMode::Unified;
-			options.shortcut = options.enabled = TRUE;
+			options.proxyMode = LaunchProxyMode::Fixed;
 			options.packaged = resolved.IsPackaged();
 			options.elevated = !options.packaged && elevationMode == APP_LAUNCH_ELEVATION_FORCE_ADMIN;
 			options.targetPath = options.packaged ? resolved.aumid : resolved.path;
 			options.applicationName = resolved.name.IsEmpty() ? entry.app.name : resolved.name;
 			options.initialArguments = resolved.arguments;
 			options.workingDirectory = resolved.workingDirectory;
-			if (!theApp.IsFixedProxyHost())
-				options.recentProfileId = g_MainTab->IsProxyRunning() ? g_MainTab->GetRunningRecentProfileId() :
-					settings->GetSelectedRecentProfileId();
-			return LaunchShortcut::Start(options) ? APP_LAUNCH_FORWARDED : APP_LAUNCH_CREATE_PROCESS_FAILED;
+			options.recentProfileId = g_MainTab->IsProxyRunning() ? g_MainTab->GetRunningRecentProfileId() :
+				settings->GetSelectedRecentProfileId();
+			return LaunchAutomationApplication(options, nullptr, route);
 		}
 	}
 	if (!g_MainTab->IsProxyRunning())
@@ -2750,7 +2936,11 @@ AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications
 		// Do not remember a wrapper or its source .lnk: future launches must target the app.
 		entry = RecentApplications::FromApplication(resolved, elevationMode == APP_LAUNCH_ELEVATION_FORCE_ADMIN);
 	}
-	if (!resolved.IsPackaged() && !ConfirmBrowserLaunchWithExistingInstances(resolved.path))
+	CString launchArguments = resolved.arguments;
+	if (!resolved.IsPackaged() && BrowserLaunchWatch::Supported(static_cast<LPCTSTR>(resolved.path)) &&
+		!ExpandLaunchEnvironment(resolved.arguments, launchArguments)) return APP_LAUNCH_INVALID_TARGET;
+	if (!ConfirmAppLaunchWithExistingInstances(resolved.IsPackaged() ? resolved.aumid : resolved.path,
+		resolved.IsPackaged(), launchArguments))
 		return APP_LAUNCH_CANCELLED;
 	const CString name = entry.app.name;
 	entry.app = resolved;
@@ -2776,14 +2966,15 @@ AppLaunchResult CPage3::LaunchInteractiveApplication(const InstalledApplications
 	return result;
 }
 
-AppLaunchResult CPage3::LaunchRecentApplication(const RecentApplications::Entry& entry)
+AppLaunchResult CPage3::LaunchRecentApplication(const RecentApplications::Entry& entry,
+	const std::shared_ptr<FixedRuntimeRoute>& route)
 {
 	if (!g_MainTab) return APP_LAUNCH_CANCELLED;
 	const CString identity = g_MainTab->IsProxyRunning() ? g_MainTab->GetRunningRecentProfileId() :
 		g_MainTab->GetPage1()->GetSelectedRecentProfileId();
 	if (entry.profileId != identity) return APP_LAUNCH_CANCELLED;
 	const AppLaunchResult result = LaunchInteractiveApplication(entry.app,
-		entry.elevated ? APP_LAUNCH_ELEVATION_FORCE_ADMIN : APP_LAUNCH_ELEVATION_AUTO, &entry);
+		entry.elevated ? APP_LAUNCH_ELEVATION_FORCE_ADMIN : APP_LAUNCH_ELEVATION_AUTO, &entry, route);
 	if (result == APP_LAUNCH_INVALID_TARGET)
 	{
 		MessageBox(Localization::Get(L"recent.unavailable"), Localization::Get(L"recent.title"), MB_OK | MB_ICONWARNING);
@@ -2828,6 +3019,8 @@ void CPage3::ShowApplicationLaunchResult(const CString& name, AppLaunchResult re
 	LPCTSTR messageKey = _T("dialog.drop_launch_failed");
 	if (result == APP_LAUNCH_INVALID_TARGET) messageKey = _T("dialog.drop_invalid");
 	else if (result == APP_LAUNCH_SHORTCUT_INVALID) messageKey = L"shortcut.recursive";
+	else if (result == APP_LAUNCH_ROUTE_INVALID) messageKey = L"app_proxy.invalid_target";
+	else if (result == APP_LAUNCH_PROXY_START_FAILED) messageKey = L"proxy.start_failed";
 	else if (result == APP_LAUNCH_UAC_CANCELLED) messageKey = _T("dialog.drop_uac_cancelled");
 	else if (result == APP_LAUNCH_ELEVATED_HELPER_FAILED) messageKey = _T("dialog.drop_elevated_failed");
 	else if (result == APP_LAUNCH_INJECTION_FAILED)
@@ -3017,9 +3210,57 @@ static CString BrowserDataDirectory(const CString& commandLine)
 	return directory;
 }
 
-BOOL CPage3::ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path, const CString& arguments)
+BOOL CPage3::ConfirmAppLaunchWithExistingInstances(LPCTSTR targetPath, BOOL packaged,
+	const CString& arguments, const LaunchProxyTarget* target)
 {
-	if (!BrowserLaunchWatch::Supported(path) || !g_MainTab || !g_MainTab->IsProxyRunning()) return TRUE;
+	if (!packaged && BrowserLaunchWatch::Supported(targetPath))
+		return ConfirmBrowserLaunchWithExistingInstances(targetPath, arguments, target);
+
+	CString image = targetPath;
+	if (!packaged)
+	{
+		WCHAR full[MAX_PATH + 1024];
+		const DWORD length = GetFullPathNameW(targetPath, _countof(full), full, nullptr);
+		if (!length || length >= _countof(full)) return TRUE;
+		image = full;
+		WCHAR expanded[_countof(full)];
+		const DWORD expandedLength = GetLongPathNameW(full, expanded, _countof(expanded));
+		if (expandedLength && expandedLength < _countof(expanded)) image = expanded;
+	}
+
+	DWORD session = 0;
+	ProxyProcessIdentity::Snapshot snapshot;
+	if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+		!ProxyProcessIdentity::QuerySnapshot(snapshot) || !snapshot.complete) return TRUE;
+	const CString name = packaged ? image : CString(PathFindFileNameW(image));
+	const DWORD access = IsVistaOrLater() ? 0x1000 : PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+	for (const auto& candidate : snapshot.processes)
+	{
+		if (!candidate.creationTime || candidate.sessionId != session ||
+			(!packaged && name.CompareNoCase(candidate.name.c_str()) != 0)) continue;
+
+		HookProcessIdentityInfo hooked = {};
+		if (m_processRegistry && m_processRegistry->Get(candidate.pid, candidate.creationTime, &hooked) &&
+			hooked.hookState == PROCESS_HOOK_STATE_SUCCEEDED) continue;
+
+		ProcessCommandLine::Handle process(OpenProcess(access, FALSE, candidate.pid));
+		if (!process.value || !ProcessCommandLine::SameLifetime(process.value, candidate.creationTime)) continue;
+		WCHAR path[MAX_PATH + 1024];
+		const bool matches = packaged ? MatchesPackagedProcess(process.value, image) :
+			GetProcessFullPath(process.value, path, _countof(path)) && image.CompareNoCase(path) == 0;
+		if (!matches) continue;
+
+		const CString message = Localization::Format(L"launch.external_app_running", static_cast<LPCTSTR>(name));
+		return MessageBox(message, Localization::Get(L"launch.external_app_title"),
+			MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK;
+	}
+	return TRUE;
+}
+
+BOOL CPage3::ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path, const CString& arguments,
+	const LaunchProxyTarget* target)
+{
+	if (!g_MainTab) return TRUE;
 	TCHAR fullPath[MAX_PATH] = {};
 	const DWORD length = GetFullPathName(path, _countof(fullPath), fullPath, NULL);
 	if (!length || length >= _countof(fullPath))
@@ -3028,7 +3269,10 @@ BOOL CPage3::ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path, const CStri
 			Localization::Get(_T("browser_reuse.title")), MB_OK | MB_ICONWARNING);
 		return FALSE;
 	}
-	const auto hooked = [this](const BrowserLaunchWatch::Identity& identity) { return IsBrowserCandidateHooked(identity); };
+	const auto hooked = [this, target](const BrowserLaunchWatch::Identity& identity) {
+		return IsBrowserCandidateHooked(identity) &&
+			g_MainTab->GetPage1()->MatchesRuntimeRoute(identity.pid, identity.time, target);
+	};
 	const CString requestedDirectory = BrowserDataDirectory(L"browser.exe " + arguments);
 	std::vector<BrowserLaunchWatch::Instance> instances;
 	DWORD sessionId = 0;
@@ -4730,6 +4974,7 @@ void CPage3::OnTimer(UINT_PTR nIDEvent)
 	{
 	case TIMER_PROCESS_REGISTRY:
 		if (m_processRegistry) m_processRegistry->PruneExited();
+		if (g_MainTab) g_MainTab->GetPage1()->PruneFixedRuntimeRoutes();
 		break;
 	case TIMER_PSLIST:
 		{
@@ -4779,26 +5024,18 @@ BOOL CPage3::ShouldProxyChildProcess(LPHookNewProcessInfo lphnpi)
 	BOOL bShouldInject = TRUE;
 	LPCTSTR skippedReason = NULL;
 	{
+		const auto fixed = g_MainTab ?
+			g_MainTab->GetPage1()->InheritFixedRuntimeRoute(lphnpi->dwProcessId, lphnpi->processCreateTime) : nullptr;
 		CSingleLock filterLock(&g_childFilterLock, TRUE);
-		if (g_ChildInjectFilter.bEnabled && !g_ChildInjectFilter.patterns.empty())
+		const auto& patterns = fixed ? fixed->childPatterns : g_ChildInjectFilter.patterns;
+		const int mode = fixed ? fixed->childFilterMode : g_ChildInjectFilter.nMode;
+		if ((fixed || g_ChildInjectFilter.bEnabled) && !patterns.empty())
 		{
-			BOOL bMatched = FALSE;
-			if (lphnpi->szAppPath[0])
-			{
-				for (size_t i = 0; i < g_ChildInjectFilter.patterns.size(); i++)
-				{
-					if (PathMatchSpecW(lphnpi->szAppPath, g_ChildInjectFilter.patterns[i]))
-					{
-						bMatched = TRUE;
-						break;
-					}
-				}
-			}
-
-			bShouldInject = (g_ChildInjectFilter.nMode == CHILDFILTER_MODE_INCLUDE)
-				? bMatched : !bMatched;
+			const bool matched = lphnpi->szAppPath[0] && std::any_of(patterns.begin(), patterns.end(),
+				[&](const CString& pattern) { return PathMatchSpecW(lphnpi->szAppPath, pattern) != FALSE; });
+			bShouldInject = mode == CHILDFILTER_MODE_INCLUDE ? matched : !matched;
 			if (!bShouldInject)
-				skippedReason = g_ChildInjectFilter.nMode == CHILDFILTER_MODE_INCLUDE
+				skippedReason = mode == CHILDFILTER_MODE_INCLUDE
 					? _T("log.process_skipped_not_included") : _T("log.process_skipped_excluded");
 		}
 	}
@@ -4811,6 +5048,13 @@ BOOL CPage3::ShouldProxyChildProcess(LPHookNewProcessInfo lphnpi)
 				skippedReason);
 	}
 	return bShouldInject;
+}
+
+BOOL CPage3::BindElevatedFixedRoute(const HookNewProcessInfo& child)
+{
+	std::lock_guard<std::mutex> lock(m_elevatedRouteLock);
+	if (!m_elevatedRoute || m_elevatedRoutePath.CompareNoCase(child.szAppPath) != 0) return FALSE;
+	return g_MainTab->GetPage1()->SetFixedRuntimeRoute(child.dwProcessId, child.processCreateTime, m_elevatedRoute);
 }
 
 AppLaunchResult CPage3::InjectNewProcess(LPHookNewProcessInfo lphnpi)
@@ -4916,22 +5160,40 @@ void CPage3::OnDropAppFile(TCHAR *pFileName)
 	LaunchAndProxyApp(pFileName, noExtraArguments, FALSE);
 }
 
-AppLaunchResult CPage3::LaunchAutomationApplication(const AutomationOptions& options, AutomationProcessIdentity* process)
+AppLaunchResult CPage3::LaunchAutomationApplication(const AutomationOptions& options, AutomationProcessIdentity* process,
+	std::shared_ptr<FixedRuntimeRoute> route)
 {
 	if (process) ZeroMemory(process, sizeof(*process));
+	const bool browser = !options.packaged && BrowserLaunchWatch::Supported(static_cast<LPCTSTR>(options.targetPath));
+	const bool interactive = options.shortcut || !options.enabled;
+	if (interactive || (browser && options.proxyMode != LaunchProxyMode::Named))
+	{
+		CString expanded;
+		if (browser)
+		{
+			CString arguments = options.initialArguments;
+			for (const auto& argument : options.targetArguments)
+				arguments += L" " + QuoteCommandLineArgument(argument);
+			if (options.literalArguments) expanded = arguments;
+			else if (!ExpandLaunchEnvironment(arguments, expanded)) return APP_LAUNCH_INVALID_TARGET;
+		}
+		const auto* target = options.proxyMode == LaunchProxyMode::Fixed ? &options.proxyTarget : nullptr;
+		if (!ConfirmAppLaunchWithExistingInstances(options.targetPath, options.packaged, expanded, target))
+			return APP_LAUNCH_CANCELLED;
+	}
+	if (options.proxyMode == LaunchProxyMode::Fixed && !route)
+	{
+		const int result = g_MainTab->GetPage1()->PrepareFixedRuntimeRoute(options.proxyTarget, route);
+		if (result != AUTOMATION_EXIT_SUCCESS)
+			return result == AUTOMATION_EXIT_ROUTE_INVALID ? APP_LAUNCH_ROUTE_INVALID : APP_LAUNCH_PROXY_START_FAILED;
+	}
+	if (route)
+	{
+		if (options.packaged) route->application.aumid = options.targetPath;
+		else route->application.path = options.targetPath;
+	}
 	AppLaunchResult result;
 	CString arguments = options.initialArguments;
-	if (options.proxyMode != LaunchProxyMode::Named && !options.packaged &&
-		BrowserLaunchWatch::Supported(static_cast<LPCWSTR>(options.targetPath)))
-	{
-		CString browserArguments = arguments;
-		for (const auto& argument : options.targetArguments)
-			browserArguments += L" " + QuoteCommandLineArgument(argument);
-		CString expanded;
-		if (options.literalArguments) expanded = browserArguments;
-		else if (!ExpandLaunchEnvironment(browserArguments, expanded)) return APP_LAUNCH_INVALID_TARGET;
-		if (!ConfirmBrowserLaunchWithExistingInstances(options.targetPath, expanded)) return APP_LAUNCH_CANCELLED;
-	}
 	if (options.packaged)
 	{
 		for (size_t i = 0; i < options.targetArguments.size(); ++i)
@@ -4939,13 +5201,13 @@ AppLaunchResult CPage3::LaunchAutomationApplication(const AutomationOptions& opt
 			if (!arguments.IsEmpty()) arguments += L" ";
 			arguments += QuoteCommandLineArgument(options.targetArguments[i]);
 		}
-		result = LaunchPackagedAppById(options.targetPath, arguments, NULL, process);
+		result = LaunchPackagedAppById(options.targetPath, arguments, NULL, process, route);
 	}
 	else
 		result = LaunchAndProxyApp(options.targetPath, options.targetArguments, TRUE,
 			options.elevated ? APP_LAUNCH_ELEVATION_FORCE_ADMIN : APP_LAUNCH_ELEVATION_AUTO,
 			options.initialArguments, options.workingDirectory, process, options.literalArguments, options.showWindow,
-			options.waitExit && options.literalArguments && options.showWindow >= 0);
+			options.waitExit && options.literalArguments && options.showWindow >= 0, route);
 	if (result == APP_LAUNCH_SUCCESS && !options.recentProfileId.IsEmpty())
 	{
 		const CString profile = AppProxyBinding::ProfileName(options.recentProfileId);
@@ -4957,8 +5219,12 @@ AppLaunchResult CPage3::LaunchAutomationApplication(const AutomationOptions& opt
 			app.workingDirectory = options.workingDirectory;
 			if (options.packaged) app.aumid = options.targetPath;
 			else app.path = options.targetPath;
-			RecentApplications::Store(profile, RecentApplications::DefaultPath(), options.recentProfileId)
-				.Remember(RecentApplications::FromApplication(app, options.elevated));
+			if (RecentApplications::Store(profile, RecentApplications::DefaultPath(), options.recentProfileId)
+				.Remember(RecentApplications::FromApplication(app, options.elevated)))
+			{
+				g_MainTab->GetPage1()->PostMessage(WM_RECENT_APPLICATIONS_CHANGED);
+				PostMessage(WM_RECENT_APPLICATIONS_CHANGED);
+			}
 		}
 	}
 	if (!options.packaged && result != APP_LAUNCH_SUCCESS && options.waitExit && options.literalArguments) {
@@ -4977,7 +5243,7 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 	AppLaunchElevationMode elevationMode,
 	const CString& initialArguments,
 	const CString& initialWorkingDirectory, AutomationProcessIdentity* process, BOOL literalArguments, int showWindow,
-	BOOL shellLaunch)
+	BOOL shellLaunch, const std::shared_ptr<FixedRuntimeRoute>& route)
 {
 	m_launchInjectionError = ERROR_SUCCESS;
 	if (!fileName || !fileName[0])
@@ -5025,7 +5291,7 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 				launchArguments += QuoteCommandLineArgument(extraArguments[i]);
 			}
 			myWow64RevertWow64FsRedirection(WowRedirOldValue);
-			return LaunchPackagedAppById(shortcut.aumid, launchArguments, NULL, process);
+			return LaunchPackagedAppById(shortcut.aumid, launchArguments, NULL, process, route);
 		}
 		if (shortcut.path.GetLength() >= _countof(szTargetPath) ||
 			shortcut.workingDirectory.GetLength() >= _countof(szBaseDir))
@@ -5060,7 +5326,7 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 	CString manifestDir;
 	if (PackagedAppSupport::IsPackagedAppPath(szTargetPath, manifestDir))
 	{
-		AppLaunchResult pkgResult = LaunchPackagedAppAndProxy(szTargetPath, manifestDir, extraArguments, launchArguments, process);
+		AppLaunchResult pkgResult = LaunchPackagedAppAndProxy(szTargetPath, manifestDir, extraArguments, launchArguments, process, route);
 		if (pkgResult == APP_LAUNCH_SUCCESS)
 		{
 			myWow64RevertWow64FsRedirection(WowRedirOldValue);
@@ -5093,17 +5359,28 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 	if (!expandedArguments.IsEmpty()) commandLine += L" " + expandedArguments;
 
 	const BrowserLaunchWatch::Observation browserObservation = CaptureBrowserCandidates(szTargetPath, shellLaunch);
+	const auto launchElevated = [&](DWORD& pid, ULONGLONG& created) {
+		{
+			std::lock_guard<std::mutex> lock(m_elevatedRouteLock);
+			m_elevatedRoute = route;
+			m_elevatedRoutePath = szTargetPath;
+		}
+		const auto result = LaunchElevatedAndProxy(GetSafeHwnd(), szTargetPath, commandLine,
+			szBaseDir[0] ? szBaseDir : nullptr, pid, created, route != nullptr);
+		{
+			std::lock_guard<std::mutex> lock(m_elevatedRouteLock);
+			m_elevatedRoute.reset();
+			m_elevatedRoutePath.Empty();
+		}
+		return result;
+	};
 	if (elevationMode == APP_LAUNCH_ELEVATION_FORCE_ADMIN)
 	{
 		myWow64RevertWow64FsRedirection(WowRedirOldValue);
 		DWORD launchedPid;
 		ULONGLONG launchedTime;
 		const DWORD started = GetTickCount();
-		AppLaunchResult result = LaunchElevatedAndProxy(
-			GetSafeHwnd(),
-			szTargetPath,
-			commandLine,
-			szBaseDir[0] == 0 ? NULL : szBaseDir, launchedPid, launchedTime);
+		AppLaunchResult result = launchElevated(launchedPid, launchedTime);
 		if (result == APP_LAUNCH_SUCCESS)
 		{
 			SetAutomationProcessIdentity(process, launchedPid, launchedTime);
@@ -5144,11 +5421,7 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 			DWORD launchedPid;
 			ULONGLONG launchedTime;
 			const DWORD started = GetTickCount();
-			AppLaunchResult result = LaunchElevatedAndProxy(
-				GetSafeHwnd(),
-				szTargetPath,
-				commandLine,
-				szBaseDir[0] == 0 ? NULL : szBaseDir, launchedPid, launchedTime);
+			AppLaunchResult result = launchElevated(launchedPid, launchedTime);
 			if (result == APP_LAUNCH_SUCCESS)
 			{
 				SetAutomationProcessIdentity(process, launchedPid, launchedTime);
@@ -5169,7 +5442,7 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
 					szTargetPath,
 					fallbackManifestDir,
 					extraArguments,
-					launchArguments, process);
+					launchArguments, process, route);
 				if (pkgResult == APP_LAUNCH_SUCCESS)
 				{
 					return APP_LAUNCH_SUCCESS;
@@ -5205,7 +5478,9 @@ AppLaunchResult CPage3::LaunchAndProxyApp(
     SetAutomationProcessIdentity(process, pi.dwProcessId, hnpi.processCreateTime);
     RecordProcessCreation(g_GlobalProxy ? g_GlobalProxy->GetTlsControl() : NULL,
         MakeProcessCreationNotice(hnpi), "launcher");
-	const AppLaunchResult injectionResult = InjectNewProcess(&hnpi);
+	const AppLaunchResult injectionResult = route &&
+		!settings->SetFixedRuntimeRoute(hnpi.dwProcessId, hnpi.processCreateTime, route) ?
+		APP_LAUNCH_INJECTION_FAILED : InjectNewProcess(&hnpi);
 	const BOOL injectionSucceeded = injectionResult == APP_LAUNCH_SUCCESS;
 	if (!injectionSucceeded && strictInjection)
 	{
@@ -5238,7 +5513,7 @@ AppLaunchResult CPage3::LaunchPackagedAppAndProxy(
 	LPCTSTR fileName,
 	const CString& manifestDir,
 	const std::vector<CString>& extraArguments,
-	const CString& initialArguments, AutomationProcessIdentity* process)
+	const CString& initialArguments, AutomationProcessIdentity* process, const std::shared_ptr<FixedRuntimeRoute>& route)
 {
 	CString aumid, packageFullName;
 	if (!PackagedAppSupport::ResolvePackagedAppAumid(fileName, manifestDir, aumid, packageFullName))
@@ -5249,10 +5524,11 @@ AppLaunchResult CPage3::LaunchPackagedAppAndProxy(
 		if (!arguments.IsEmpty()) arguments += _T(" ");
 		arguments += QuoteCommandLineArgument(extraArguments[i]);
 	}
-	return LaunchPackagedAppById(aumid, arguments, NULL, process);
+	return LaunchPackagedAppById(aumid, arguments, NULL, process, route);
 }
 
-AppLaunchResult CPage3::LaunchPackagedAppById(LPCTSTR aumid, const CString& arguments, AppLauncherResult* outcome, AutomationProcessIdentity* process)
+AppLaunchResult CPage3::LaunchPackagedAppById(LPCTSTR aumid, const CString& arguments, AppLauncherResult* outcome,
+	AutomationProcessIdentity* process, const std::shared_ptr<FixedRuntimeRoute>& route)
 {
 	if (outcome) { ZeroMemory(outcome,sizeof(*outcome)); outcome->error=ERROR_GEN_FAILURE; }
 	if (!aumid || !aumid[0]) return APP_LAUNCH_INVALID_TARGET;
@@ -5313,6 +5589,11 @@ AppLaunchResult CPage3::LaunchPackagedAppById(LPCTSTR aumid, const CString& argu
 		return APP_LAUNCH_PACKAGED_INJECTION_FAILED;
 	}
 	const ULONGLONG creationTime = ProcessActions::CreationTime(hTargetProc);
+	if (route && !g_MainTab->GetPage1()->SetFixedRuntimeRoute(processId, creationTime, route))
+	{
+		CloseHandle(hTargetProc);
+		return APP_LAUNCH_PACKAGED_INJECTION_FAILED;
+	}
 	SetAutomationProcessIdentity(process, processId, creationTime);
     if(outcome) {
         HookProcessIdentityInfo identity={};

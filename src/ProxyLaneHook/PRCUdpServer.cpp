@@ -116,7 +116,8 @@ INT CPRCUdpServer::OnLocalThreadRegister(LPPRCClient lpPRCClient)
 		PrintText(_T("Failed to get proxy information.\r\n"));
 		return -WSAEINVAL;
 	}
-	if (!pProxySettings->GetProxySettings(&settings))
+	if (!pProxySettings->GetProcessProfile(lpPRCClient->dwPid, lpPRCClient->processCreateTime,
+		&settings, nullptr, nullptr) && !pProxySettings->GetProxySettings(&settings))
 	{
 		PrintText(_T("Failed to get proxy settings.\r\n"));
 		return -WSAEINVAL;

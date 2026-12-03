@@ -69,7 +69,7 @@ public:
         m_btnStopCore.SetBackdropColor(UiTheme::Surface());
 
         m_lblUuid.Create(Localization::Get(L"vmess.uuid"), WS_CHILD | SS_NOPREFIX, CRect(), parent, UuidLabelId);
-        m_editUuid.Create(WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, CRect(), parent, UuidEditId);
+        m_editUuid.Create(WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, CRect(), parent, UuidEditId);
         m_editUuid.SendMessage(EM_SETCUEBANNER, TRUE, (LPARAM)L"xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
 
         m_lblSecurity.Create(Localization::Get(L"vmess.security"), WS_CHILD | SS_NOPREFIX, CRect(), parent, SecurityLabelId);

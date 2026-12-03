@@ -8,10 +8,12 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
 
 import psutil
 
-from ExitWarningE2ETests import CALLBACK, USER, owned_pipe, settings_page, wait_for, windows
+from ExitWarningE2ETests import CALLBACK, USER, owned_pipe, settings_page, text, wait_for, windows
 from ManagedProxyChainE2ETests import select, subscribe_setting
 from TimezoneTransportE2ETests import Fixture
 
@@ -26,6 +28,9 @@ class ComboBoxInfo(ctypes.Structure):
 
 USER.GetComboBoxInfo.argtypes = [wintypes.HWND, ctypes.POINTER(ComboBoxInfo)]
 USER.GetDpiForWindow.argtypes = [wintypes.HWND]
+USER.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+USER.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 
 
 def node_combo(window):
@@ -142,6 +147,54 @@ def run(products):
             select(page, 0x2415, "Direct")
             wait_for(lambda: not USER.IsWindowVisible(combo), "Direct has no nodes to probe")
             print("PASS: switching groups probes every node, including revisits, custom proxies and each chain")
+
+            switch_and_probe("Refresh test", selected, other)
+            settings = settings_page(main)
+            assert USER.PostMessageW(settings, 0x111, 1, 0)  # start the selected profile
+
+            def proxy_started():
+                for window in windows(process.pid):
+                    if text(window) == "Third-party TUN detected":
+                        button = USER.GetDlgItem(window, 6)
+                        USER.PostMessageW(window, 0x111 if button else 0x0400 + 102, 6, button or 0)
+                return owned_pipe(process.pid)
+
+            pipe = wait_for(proxy_started, "selected subscription enabled")
+            wait_for(probe_finished, "startup of active subscription finished")
+            stalled = Event()
+            release = Event()
+
+            def hold_probe(*_):
+                stalled.set()
+                release.wait(15)
+                raise EOFError
+
+            selected.allowed = set(selected.targets)
+            selected.before_forward = hold_probe
+            try:
+                east_requests, west_requests = len(east.targets), len(west.targets)
+                assert USER.PostMessageW(page, 0x111, 0x2417, USER.GetDlgItem(page, 0x2417))
+                assert stalled.wait(10), "active subscription did not start a delay request"
+                assert probe_finished(), "the stalled request should use the active core"
+
+                group_combo = USER.GetDlgItem(page, 0x2415)
+                label = ctypes.create_unicode_buffer("Another subscription")
+                assert USER.SendMessageW(group_combo, 0x14D, -1, ctypes.addressof(label)) >= 0
+                result = ctypes.c_size_t()
+                switched_at = monotonic()
+                assert USER.SendMessageTimeoutW(page, 0x111, 0x2415 | (1 << 16), group_combo,
+                                                2, 3000, ctypes.byref(result)), \
+                    "switching subscriptions blocked the window while the old delay request was stalled"
+                wait_for(lambda: len(east.targets) > east_requests and len(west.targets) > west_requests,
+                         "both nodes in the new active subscription are probed")
+                assert monotonic() - switched_at < 8, "new probes waited for the old delay request to time out"
+                assert text(group_combo) == "Another subscription"
+                assert owned_pipe(process.pid) == pipe, "the proxy listener changed during the hot switch"
+                session = json.loads((root / "vmess-session.json").read_text(encoding="utf-8"))
+                assert session["last_profile"] == "Another subscription" and session["was_core_running"]
+                print("PASS: switching active subscriptions stays responsive during a stalled delay request")
+            finally:
+                release.set()
         finally:
             if process.poll() is None:
                 for child in psutil.Process(process.pid).children(recursive=True):

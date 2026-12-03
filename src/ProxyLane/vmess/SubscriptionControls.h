@@ -34,7 +34,7 @@ public:
         m_parent = parent;
 
         m_lblUrl.Create(Localization::Get(L"sub.url"), WS_CHILD | SS_NOPREFIX, CRect(), parent, UrlLabelId);
-        m_editUrl.Create(WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, CRect(), parent, UrlEditId);
+        m_editUrl.Create(WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD, CRect(), parent, UrlEditId);
         m_editUrl.SendMessage(EM_SETCUEBANNER, TRUE, (LPARAM)L"https://...");
 
         m_btnRefresh.Create(Localization::Get(L"sub.refresh"),

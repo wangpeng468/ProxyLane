@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · English
 
-ProxyLane is a per-process proxy tool for Windows. **mofan** maintains this fork, which adds Mihomo subscriptions and VMess, proxy-chain groups and diagnostics, and per-app launch and environment controls. The upstream documentation covers the original features, compatibility, and build instructions.
+ProxyLane is a per-process proxy tool for Windows. **mofan** maintains this fork, which adds Mihomo subscriptions and VMess, proxy-chain groups and diagnostics, and the ability to assign different proxies to individual apps. The upstream documentation covers the original features, compatibility, and build instructions.
 
 [Current repository: wangpeng468/ProxyLane](https://github.com/wangpeng468/ProxyLane) · [Upstream: threatexpert/ProxyLane](https://github.com/threatexpert/ProxyLane) · [MIT license](LICENSE)
 
@@ -10,9 +10,9 @@ ProxyLane is a per-process proxy tool for Windows. **mofan** maintains this fork
 
 ## Demo
 
-Red boxes highlight added or changed controls. The demo uses a separate test configuration and sample nodes. Exit Check shows how the app reports an unverified exit in the local test environment.
+The screenshots show fixed app proxies, the launch shortcut menu, the window badge, and proxy-chain groups in the Simplified Chinese interface of ProxyLane 1.5.4. Red outlines mark the controls used in the walkthrough. The sample nodes run locally, so the public latency check shows `Error`.
 
-![ProxyLane fork demo with added and changed controls outlined in red](demo.gif)
+![ProxyLane 1.5.4 demo in Simplified Chinese](demo.gif)
 
 ## Features, usage, and implementation
 
@@ -36,7 +36,15 @@ Red boxes highlight added or changed controls. The demo uses a separate test con
 ### App launch and process capture
 
 - **Use**　In **Apps & Processes**, drop an executable or shortcut or choose **Choose App to Launch**. You can relaunch a recent app or select an existing process in the tree and choose **Proxy selected**. Use the empty-state action to return to the full process list.
+- **Launch prompt**　When an app is already running outside ProxyLane, ProxyLane warns that a second launch may reuse the existing process. Save your work and exit the app and its background processes before launching it through ProxyLane.
 - **Implementation**　App launch and process capture use the upstream per-process hooks. The tree and capture markers follow process relationships and proxy state. When attaching to a running process, the proxy applies to subsequent connections.
+
+### Fixed app proxies and launch shortcuts
+
+- **Assign a proxy**　Right-click a recent app in **Apps & Processes** and choose **Set fixed proxy…**. You can assign a saved profile, a subscription node, or a proxy chain. Other apps that follow the unified proxy continue using that configuration.
+- **Apply to a running app**　Changing an active fixed proxy disconnects old proxy connections. New connections use the selected proxy. When assigning a fixed proxy to an app currently using the unified proxy, you can apply it on the next launch or save your work and choose **Restart and apply**.
+- **Create a shortcut**　Choose **Create launch shortcut…** in the same menu, then double-click the Windows shortcut to start the app through ProxyLane. A fixed proxy shortcut stores the route chosen when you create it. After changing the binding, create a new shortcut to use the new route.
+- **Use the window badge**　Right-click the proxy badge in the upper-right corner of a captured app to change or turn off its proxy. ProxyLane asks for confirmation before turning off the unified proxy or switching it when other apps are affected.
 
 ### Automatic time zone and app language
 

@@ -20,14 +20,16 @@ public:
     {
         bool active = false;
         bool canPin = false;
+        bool fixedProxy = false;
         BadgeTone tone = TONE_ACTIVE;
         CString text;
         CString detailText;
     };
 
     using PidCheckCallback = std::function<bool(DWORD pid)>;
-    using StateQueryCallback = std::function<BadgeState()>;
+    using StateQueryCallback = std::function<BadgeState(DWORD pid)>;
     using ActivateMainCallback = std::function<void()>;
+    using ContextMenuCallback = std::function<void(HWND badge, HWND target, POINT position)>;
 
     CProxyBadgeOverlay();
     virtual ~CProxyBadgeOverlay();
@@ -36,7 +38,8 @@ public:
         PidCheckCallback pidCheck,
         StateQueryCallback stateQuery,
         bool enabled,
-        ActivateMainCallback activateMain = nullptr);
+        ActivateMainCallback activateMain = nullptr,
+        ContextMenuCallback contextMenu = nullptr);
     void Shutdown();
 
     void SetEnabled(bool enabled);
@@ -61,7 +64,10 @@ private:
     {
         HWND badgeHwnd = NULL;
         CString renderedText;
+        CString detailText;
+        bool canPin = false;
         BadgeTone renderedTone = TONE_ACTIVE;
+        bool renderedFixedProxy = false;
         int renderedDpi = 0;
         CSize badgeSize = CSize(0, 0);
         CRect lastRect = CRect(0, 0, 0, 0);
@@ -76,11 +82,12 @@ private:
     void SyncAllTargetWindows();
     void UpdateHoverTooltip();
     void TogglePinnedTooltip(HWND badge);
+    void ShowContextMenu(HWND badge, POINT position);
     void HideHoverTooltip();
     void DestroyHoverTooltip();
     HWND CreateBadgeWindow();
     HWND CreateTooltipWindow();
-    void RenderBadge(HWND badgeHwnd, const CString& text, BadgeTone tone, int dpi, CSize& outSize);
+    void RenderBadge(HWND badgeHwnd, const BadgeState& state, int dpi, CSize& outSize);
     void RenderTooltip(HWND tipHwnd, const CString& detailText, BadgeTone tone, int dpi, CSize& outSize);
     static bool GetVisualWindowBounds(HWND hwnd, RECT& outRect);
     static bool IsWindowCloaked(HWND hwnd);
@@ -98,6 +105,8 @@ private:
     static LRESULT CALLBACK BadgeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     PidCheckCallback m_pidCheck;
+    ContextMenuCallback m_contextMenu;
+    bool m_menuOpen = false;
     StateQueryCallback m_stateQuery;
     ActivateMainCallback m_activateMain;
     bool m_enabled = true;
@@ -113,13 +122,10 @@ private:
 
     std::map<HWND, std::unique_ptr<BadgeEntry>> m_badges;
 
-    CString m_lastDetailText;
-    BadgeTone m_lastTone = TONE_ACTIVE;
     HWND m_tooltipHwnd = NULL;
     HWND m_hoveredTarget = NULL;
     HWND m_pinnedTarget = NULL;
     HWND m_suppressedHoverTarget = NULL;
-    bool m_canPin = false;
     CString m_tooltipRenderedText;
     BadgeTone m_tooltipRenderedTone = TONE_ACTIVE;
     int m_tooltipRenderedDpi = 0;

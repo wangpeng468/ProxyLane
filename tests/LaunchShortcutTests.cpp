@@ -114,9 +114,11 @@ static void TestArguments()
         ParseCommand(bytes.data(), static_cast<DWORD>(bytes.size()), parsed), "fixed route wire codec");
     Equal(fixed, parsed);
     parsed.proxyTarget.node.MakeLower();
-    Check(AutomationCommandKey(fixed) != AutomationCommandKey(parsed) &&
-        CProfileCommandBroker::RuntimeDirectoryKey(fixed) != CProfileCommandBroker::RuntimeDirectoryKey(parsed),
-        "case-sensitive subscription nodes have distinct owners and runtime directories");
+    AutomationOptions unifiedOwner;
+    unifiedOwner.proxyMode = LaunchProxyMode::Unified;
+    Check(AutomationCommandKey(fixed) == AutomationCommandKey(unifiedOwner) &&
+        AutomationCommandKey(parsed) == AutomationCommandKey(unifiedOwner),
+        "fixed launches share the unified command receiver");
     Check(!ParseAutomationOptions(L"ProxyLane.exe --auto --follow-proxy --profile A --run app.exe", parsed, error) &&
         !ParseAutomationOptions(L"ProxyLane.exe --auto --follow-proxy --subscription-node A --run app.exe", parsed, error) &&
         !ParseAutomationOptions(L"ProxyLane.exe --auto --fixed-profile aaaa --run app.exe", parsed, error), "reject mixed or incomplete routing");

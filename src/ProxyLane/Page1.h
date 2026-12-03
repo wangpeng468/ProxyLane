@@ -9,6 +9,7 @@
 #include "ProxyController.h"
 #include "ProxyProfileStore.h"
 #include "TimezoneCatalog.h"
+#include "TimezoneProbe.h"
 #include "TunConflict.h"
 #include "SshAuthControls.h"
 #include "vmess\VmessControls.h"
@@ -24,6 +25,36 @@
 #include <memory>
 #include <vector>
 
+
+struct FixedRuntimeCore
+{
+	CString directory;
+	std::string key;
+	std::unique_ptr<Vmess::CoreManager> manager;
+	~FixedRuntimeCore();
+};
+
+struct FixedRuntimeRoute
+{
+	ProxyInfo proxy{};
+	ProxyChain chain;
+	LaunchProxyTarget target;
+	InstalledApplications::Application application;
+	ProxySettingsInfo settings{};
+	ProxyTimezonePayload timezone{};
+	DWORD language = PROXY_LANGUAGE_SYSTEM;
+	DWORD autoProfileExpires = 0;
+	bool autoTimezone = false, autoLanguage = false;
+	AsyncSnapshot<TimezoneProbe::Result> autoProfile;
+	void RefreshAutoProfile();
+	std::vector<CString> targetPatterns, childPatterns;
+	int targetFilterMode = TARGETFILTER_MODE_BYPASS;
+	int childFilterMode = CHILDFILTER_MODE_EXCLUDE;
+	CString label, detail;
+	std::shared_ptr<FixedRuntimeCore> core;
+	bool isChain = false;
+	bool stopped = false;
+};
 
 // CPage1 对话框
 
@@ -164,7 +195,8 @@ private:
 	ProxyInfo m_ProxyInfo;
 	ProxyChain m_runtimeChain;	// empty = single upstream; guarded by m_runtimeLock
 	ProxySettingsInfo m_runtimeSettings;
-	CCriticalSection m_runtimeLock;
+	mutable CCriticalSection m_runtimeLock;
+	std::map<std::pair<DWORD, ULONGLONG>, std::shared_ptr<FixedRuntimeRoute>> m_fixedRoutes;
 	BOOL m_runtimeSettingsValid;
 	ProxyTimezonePayload m_runtimeTimezone;
 	int m_runtimeTimezoneMode = TIMEZONE_MODE_OFF;
@@ -323,16 +355,30 @@ public:
 	void ReplaceUnavailableChainHop();
 	BOOL StartProxy(BOOL showErrors);
 	int StartAutomationProxy(const AutomationOptions& options);
-	bool ChooseFixedProxy(LaunchProxyTarget& target);
+	bool ChooseFixedProxy(LaunchProxyTarget& target, const CString& notice, bool* restart);
 	CString RunningProxyLabel() const;
 	BOOL StartProxyFromUi();
-	BOOL StopProxy();
+	BOOL StopProxy(bool shutdown = false);
+	void DisconnectUnifiedProcesses();
 	BOOL IsProxyRunning() const;
 	bool CanAutomaticallyProbeLatency() const;
 	BOOL IsVmessCoreBlockingLaunch(CString* reason = NULL) const;
 	void RecordVmessLaunchedProcess(DWORD pid, ULONGLONG createTime, LPCTSTR name);
 	void RestoreLastSessionState();
-	CProxyBadgeOverlay::BadgeState GetProxyBadgeState();
+	CProxyBadgeOverlay::BadgeState GetProxyBadgeState(DWORD pid = 0);
+	bool ChangeFixedRuntimeRoute(const LaunchProxyTarget& target, const std::vector<std::pair<DWORD, ULONGLONG>>& processes,
+		const InstalledApplications::Application& application);
+	std::shared_ptr<FixedRuntimeRoute> GetFixedRuntimeRoute(DWORD pid, ULONGLONG created);
+	bool ChangeBadgeFixedRoute(DWORD pid, ULONGLONG created, const LaunchProxyTarget* target);
+	bool ApplyFixedRuntimeRoute(const std::shared_ptr<FixedRuntimeRoute>& route,
+		const std::vector<std::pair<DWORD, ULONGLONG>>& processes);
+	int PrepareFixedRuntimeRoute(const LaunchProxyTarget& target, std::shared_ptr<FixedRuntimeRoute>& route);
+	bool SetFixedRuntimeRoute(DWORD pid, ULONGLONG created, const std::shared_ptr<FixedRuntimeRoute>& route);
+	bool MatchesRuntimeRoute(DWORD pid, ULONGLONG created, const LaunchProxyTarget* target);
+	BOOL GetProcessProfile(DWORD pid, ULONGLONG created, LPProxySettingsInfo settings,
+		LPProxyTimezonePayload timezone, DWORD* language) override;
+	std::shared_ptr<FixedRuntimeRoute> InheritFixedRuntimeRoute(DWORD pid, ULONGLONG created);
+	void PruneFixedRuntimeRoutes();
 	void ReportProxyRuntimeFailure(bool connectingProxy, bool isTcp, DWORD error);
 	void ReportProxyRuntimeTrafficFlow();
 	void ClearProxyRuntimeFailure();

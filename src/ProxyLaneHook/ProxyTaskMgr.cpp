@@ -192,6 +192,14 @@ void CProxyTCPTaskMgr::CompleteReconnect(BOOL disconnect)
     }
 }
 
+void CProxyTCPTaskMgr::DisconnectProcess(DWORD pid, ULONGLONG created)
+{
+	CTSList<CTcpProxyTask*>::critical lock = m_tasklist;
+	for (auto* task : m_tasklist)
+		if (task->m_PRCClient.dwPid == pid && task->m_PRCClient.processCreateTime == created)
+			task->m_reconnectPending = true;
+}
+
 VOID CProxyTCPTaskMgr::OnTimer(UINT_PTR nIDEvent)
 {
 	switch(nIDEvent)
@@ -502,6 +510,7 @@ INT  CProxyUDPTaskMgr::KillTasks(LPPRCClient lpPRCClient)
 VOID CProxyUDPTaskMgr::RemoveAllTasks()
 {
 	CTSList<CUdpProxyTask*>::critical lc = m_tasklist;
+	m_disconnectProcesses.clear();
 	while (!m_tasklist.empty())
 	{
 		CUdpProxyTask *pObj = m_tasklist.front();
@@ -548,6 +557,12 @@ VOID CProxyUDPTaskMgr::ClearTaskPortStates(CUdpProxyTask *pTask)
 	}
 }
 
+void CProxyUDPTaskMgr::DisconnectProcess(DWORD pid, ULONGLONG created)
+{
+	CTSList<CUdpProxyTask*>::critical lock = m_tasklist;
+	if (!m_tasklist.empty()) m_disconnectProcesses.emplace(pid, created);
+}
+
 VOID CProxyUDPTaskMgr::OnTimer(UINT_PTR nIDEvent)
 {
 	switch(nIDEvent)
@@ -559,6 +574,8 @@ VOID CProxyUDPTaskMgr::OnTimer(UINT_PTR nIDEvent)
 				it != m_tasklist.end(); )
 			{
 				CUdpProxyTask *pObj = *it;
+				if (m_disconnectProcesses.count({pObj->m_PRCClient.dwPid, pObj->m_PRCClient.processCreateTime}))
+					pObj->CloseTask("fixed proxy changed");
 				pObj->OnMaintenanceTimer();
 				if (pObj->IsClosed())
 				{
@@ -570,6 +587,7 @@ VOID CProxyUDPTaskMgr::OnTimer(UINT_PTR nIDEvent)
 					++it;
 				}
 			}
+			m_disconnectProcesses.clear();
 			if (m_tasklist.empty())
 			{
 				KillTimer(TIMER_TCPPERTASK);

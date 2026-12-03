@@ -111,11 +111,13 @@ BOOL CProxyBadgeOverlay::Initialize(
     PidCheckCallback pidCheck,
     StateQueryCallback stateQuery,
     bool enabled,
-    ActivateMainCallback activateMain)
+    ActivateMainCallback activateMain,
+    ContextMenuCallback contextMenu)
 {
     m_pidCheck = std::move(pidCheck);
     m_stateQuery = std::move(stateQuery);
     m_activateMain = std::move(activateMain);
+    m_contextMenu = std::move(contextMenu);
     m_enabled = enabled;
 
     if (m_badgeClassName.IsEmpty())
@@ -352,8 +354,35 @@ LRESULT CALLBACK CProxyBadgeOverlay::BadgeWndProc(HWND hwnd, UINT msg, WPARAM wP
         if (s_instance && s_instance->m_activateMain)
             s_instance->m_activateMain();
         return 0;
+    case WM_CONTEXTMENU:
+        if (s_instance)
+        {
+            POINT position = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            s_instance->ShowContextMenu(hwnd, position);
+        }
+        return 0;
     default:
         return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+void CProxyBadgeOverlay::ShowContextMenu(HWND badge, POINT position)
+{
+    if (!m_contextMenu || m_menuOpen) return;
+    for (const auto& entry : m_badges)
+    {
+        if (!entry.second || entry.second->badgeHwnd != badge) continue;
+        const HWND target = entry.first;
+        if (position.x == -1 && position.y == -1)
+        {
+            position.x = entry.second->lastRect.left;
+            position.y = entry.second->lastRect.bottom;
+        }
+        m_menuOpen = true;
+        HideHoverTooltip();
+        m_contextMenu(badge, target, position);
+        m_menuOpen = false;
+        return;
     }
 }
 
@@ -403,9 +432,8 @@ void CProxyBadgeOverlay::DestroyHoverTooltip()
 
 void CProxyBadgeOverlay::TogglePinnedTooltip(HWND badge)
 {
-    if (!m_canPin) return;
     for (const auto& pair : m_badges)
-        if (pair.second && pair.second->badgeHwnd == badge)
+        if (pair.second && pair.second->canPin && pair.second->badgeHwnd == badge)
         {
             const bool unpin = m_pinnedTarget == pair.first;
             m_pinnedTarget = unpin ? NULL : pair.first;
@@ -450,20 +478,6 @@ void CProxyBadgeOverlay::SyncAllTargetWindows()
         return;
     }
 
-    const BadgeState state = m_stateQuery();
-    if (!state.active || state.text.IsEmpty())
-    {
-        ClearAllBadges();
-        HideHoverTooltip();
-        KillTimer(kGuardTimerId);
-        KillTimer(kHoverTimerId);
-        return;
-    }
-    m_lastDetailText = state.detailText;
-    m_lastTone = state.tone;
-    m_canPin = state.canPin;
-    if (!m_canPin) m_pinnedTarget = m_suppressedHoverTarget = NULL;
-
     EnumContext ctx;
     ctx.selfPid = ::GetCurrentProcessId();
     ctx.pidCheck = &m_pidCheck;
@@ -475,6 +489,10 @@ void CProxyBadgeOverlay::SyncAllTargetWindows()
         HWND target = ctx.targets[i];
         if (!IsEligibleTopLevelWindow(target))
             continue;
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(target, &pid);
+        const BadgeState state = m_stateQuery(pid);
+        if (!state.active || state.text.IsEmpty()) continue;
 
         RECT targetRect = {};
         if (!GetVisualWindowBounds(target, targetRect))
@@ -488,6 +506,8 @@ void CProxyBadgeOverlay::SyncAllTargetWindows()
         auto& slot = m_badges[target];
         if (!slot)
             slot.reset(new BadgeEntry());
+        slot->detailText = state.detailText;
+        slot->canPin = state.canPin;
         if (!slot->badgeHwnd || !::IsWindow(slot->badgeHwnd))
         {
             slot->badgeHwnd = CreateBadgeWindow();
@@ -502,15 +522,18 @@ void CProxyBadgeOverlay::SyncAllTargetWindows()
             !slot->visible ||
             slot->renderedText != state.text ||
             slot->renderedTone != state.tone ||
+            slot->renderedFixedProxy != state.fixedProxy ||
             slot->renderedDpi != dpi ||
             slot->badgeSize.cx <= 0 ||
             slot->badgeSize.cy <= 0;
 
         if (needRender)
         {
-            RenderBadge(slot->badgeHwnd, state.text, state.tone, dpi, slot->badgeSize);
+            RenderBadge(slot->badgeHwnd, state, dpi, slot->badgeSize);
+            ::SetWindowTextW(slot->badgeHwnd, state.text);
             slot->renderedText = state.text;
             slot->renderedTone = state.tone;
+            slot->renderedFixedProxy = state.fixedProxy;
             slot->renderedDpi = dpi;
         }
 
@@ -573,7 +596,7 @@ void CProxyBadgeOverlay::SyncAllTargetWindows()
     // Keep a lightweight guard timer while proxy is active so newly opened proxied windows
     // or Z-order changes are always reflected promptly.
     SetTimer(kGuardTimerId, 500, NULL);
-    if (!m_badges.empty() && !m_lastDetailText.IsEmpty())
+    if (!m_badges.empty())
     {
         SetTimer(kHoverTimerId, 120, NULL);
         UpdateHoverTooltip();
@@ -587,14 +610,14 @@ void CProxyBadgeOverlay::SyncAllTargetWindows()
 
 void CProxyBadgeOverlay::UpdateHoverTooltip()
 {
-    if (!m_enabled || m_badges.empty() || m_lastDetailText.IsEmpty())
+    if (!m_enabled || m_menuOpen || m_badges.empty())
     {
         HideHoverTooltip();
         return;
     }
 
     const auto pinned = m_badges.find(m_pinnedTarget);
-    if (pinned == m_badges.end()) m_pinnedTarget = NULL;
+    if (pinned == m_badges.end() || !pinned->second || !pinned->second->canPin) m_pinnedTarget = NULL;
     HWND hitTarget = m_pinnedTarget;
     const BadgeEntry* hitEntry = m_pinnedTarget ? pinned->second.get() : NULL;
 
@@ -633,7 +656,7 @@ void CProxyBadgeOverlay::UpdateHoverTooltip()
         }
     }
 
-    if (!hitTarget || !hitEntry || !hitEntry->visible)
+    if (!hitTarget || !hitEntry || !hitEntry->visible || hitEntry->detailText.IsEmpty())
     {
         HideHoverTooltip();
         return;
@@ -659,17 +682,17 @@ void CProxyBadgeOverlay::UpdateHoverTooltip()
     const int dpi = MonitorDpiForWindow(hitTarget);
     const bool needRender =
         !m_tooltipVisible ||
-        m_tooltipRenderedText != m_lastDetailText ||
-        m_tooltipRenderedTone != m_lastTone ||
+        m_tooltipRenderedText != hitEntry->detailText ||
+        m_tooltipRenderedTone != hitEntry->renderedTone ||
         m_tooltipRenderedDpi != dpi ||
         m_tooltipSize.cx <= 0 ||
         m_tooltipSize.cy <= 0;
 
     if (needRender)
     {
-        RenderTooltip(m_tooltipHwnd, m_lastDetailText, m_lastTone, dpi, m_tooltipSize);
-        m_tooltipRenderedText = m_lastDetailText;
-        m_tooltipRenderedTone = m_lastTone;
+        RenderTooltip(m_tooltipHwnd, hitEntry->detailText, hitEntry->renderedTone, dpi, m_tooltipSize);
+        m_tooltipRenderedText = hitEntry->detailText;
+        m_tooltipRenderedTone = hitEntry->renderedTone;
         m_tooltipRenderedDpi = dpi;
     }
 
@@ -875,7 +898,7 @@ void CProxyBadgeOverlay::RenderTooltip(HWND tipHwnd, const CString& detailText, 
     ::ReleaseDC(NULL, screenDc);
 }
 
-void CProxyBadgeOverlay::RenderBadge(HWND badgeHwnd, const CString& text, BadgeTone tone, int dpi, CSize& outSize)
+void CProxyBadgeOverlay::RenderBadge(HWND badgeHwnd, const BadgeState& state, int dpi, CSize& outSize)
 {
     // A shortcut can show a badge before the main window paints.
     if (!UiTheme::EnsureGdiplus())
@@ -884,6 +907,7 @@ void CProxyBadgeOverlay::RenderBadge(HWND badgeHwnd, const CString& text, BadgeT
         return;
     }
     auto S = [dpi](int v) { return ProxyBadgeGeometry::ScaleDip(v, dpi); };
+    const CString& text = state.text;
 
     const float fontSizePx = static_cast<float>(S(12));
     Gdiplus::FontFamily family(L"Microsoft YaHei UI");
@@ -906,12 +930,13 @@ void CProxyBadgeOverlay::RenderBadge(HWND badgeHwnd, const CString& text, BadgeT
     }
 
     const int padX = S(10);
-    const int dotSize = S(8);
-    const int dotGap = S(6);
+    const int markerSize = S(state.fixedProxy ? 12 : 8);
+    const int markerGap = S(6);
     const int height = S(24);
     const int maxTextW = S(420);
     const int textW = min(maxTextW, static_cast<int>(measured.Width + 4.0f));
-    const int width = padX + dotSize + dotGap + textW + padX;
+    const int textX = padX + markerSize + markerGap;
+    const int width = textX + textW + padX;
     outSize = CSize(width, height);
 
     BITMAPINFO bmi = {};
@@ -945,27 +970,42 @@ void CProxyBadgeOverlay::RenderBadge(HWND badgeHwnd, const CString& text, BadgeT
 
             Gdiplus::Color dotColor = Gdiplus::Color(255, 34, 197, 94);
             Gdiplus::Color textColor = Gdiplus::Color(245, 248, 250, 252);
-            if (tone == TONE_ERROR)
+            if (state.tone == TONE_ERROR)
             {
                 dotColor = Gdiplus::Color(255, 239, 68, 68);
             }
-            else if (tone == TONE_WARNING)
+            else if (state.tone == TONE_WARNING)
             {
                 dotColor = Gdiplus::Color(255, 245, 158, 11);
             }
-            else if (tone == TONE_STOPPED)
+            else if (state.tone == TONE_STOPPED)
             {
                 dotColor = Gdiplus::Color(255, 148, 163, 184);
                 textColor = Gdiplus::Color(210, 203, 213, 225);
             }
-            Gdiplus::SolidBrush dotBrush(dotColor);
-            const float dotY = static_cast<float>(height - dotSize) * 0.5f;
-            g.FillEllipse(&dotBrush, static_cast<float>(padX), dotY,
-                static_cast<float>(dotSize), static_cast<float>(dotSize));
+            Gdiplus::SolidBrush markerBrush(dotColor);
+            const float markerX = static_cast<float>(padX);
+            const float markerY = static_cast<float>(height - markerSize) * 0.5f;
+            if (state.fixedProxy)
+            {
+                const float scale = markerSize / 12.0f;
+                Gdiplus::Pen shackle(dotColor, 1.5f * scale);
+                g.DrawArc(&shackle, markerX + 3.0f * scale, markerY + 1.5f * scale,
+                    6.0f * scale, 8.0f * scale, 180.0f, 180.0f);
+                Gdiplus::GraphicsPath body;
+                AddRoundedRectPath(body, markerX + scale, markerY + 5.5f * scale,
+                    10.0f * scale, 6.0f * scale, 1.5f * scale);
+                g.FillPath(&markerBrush, &body);
+            }
+            else
+            {
+                g.FillEllipse(&markerBrush, markerX, markerY,
+                    static_cast<float>(markerSize), static_cast<float>(markerSize));
+            }
 
             Gdiplus::SolidBrush textBrush(textColor);
             Gdiplus::RectF textRect(
-                static_cast<float>(padX + dotSize + dotGap),
+                static_cast<float>(textX),
                 0.0f,
                 static_cast<float>(textW),
                 static_cast<float>(height));

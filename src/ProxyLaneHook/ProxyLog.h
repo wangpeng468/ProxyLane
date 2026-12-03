@@ -14,6 +14,7 @@ public:
 	void LogText(LPCWSTR lpText);
 	void LogNewProxyTask(const LPPRCClient lpC);
 	BOOL ShouldInjectNewProcess(LPHookNewProcessInfo lphnpi);
+	BOOL BindElevatedFixedRoute(const HookNewProcessInfo& child) override;
 	void OnChildInjectionResult(LPHookNewProcessInfo lphnpi, BOOL succeeded);
 	void OnHookWsock(LPHookWSockResult res);
 	void OnHookLogtext(LPHookLogtext log);

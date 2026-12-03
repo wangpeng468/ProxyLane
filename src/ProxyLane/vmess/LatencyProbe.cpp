@@ -330,6 +330,7 @@ void RunConcurrentProxyDelayPool(
     const std::vector<std::string>& names,
     DWORD delayTimeoutMs,
     const std::atomic<bool>& cancelled,
+    HANDLE cancelEvent,
     const LatencyProbeSession::ItemCallback& onItemResult)
 {
     if (names.empty())
@@ -359,10 +360,10 @@ void RunConcurrentProxyDelayPool(
                     const bool measured = providerName.empty()
                         ? MihomoApi::MeasureProxyDelay(
                             apiPort, apiSecret, names[idx], kDefaultUrlTestEndpoint,
-                            effectiveTimeout, delayMs, err)
+                            effectiveTimeout, delayMs, err, cancelEvent)
                         : MihomoApi::MeasureProviderProxyDelay(
                             apiPort, apiSecret, providerName, names[idx], kDefaultUrlTestEndpoint,
-                            effectiveTimeout, delayMs, err);
+                            effectiveTimeout, delayMs, err, cancelEvent);
                     if (!measured || delayMs != 0)
                         break;
                 }
@@ -487,15 +488,15 @@ void LatencyProbeSession::TerminateEphemeralProcess()
 void LatencyProbeSession::CancelAndJoin()
 {
     m_cancelled.store(true);
-    if (m_chainCancel) SetEvent(m_chainCancel);
+    if (m_cancelEvent) SetEvent(m_cancelEvent);
     TerminateEphemeralProcess();
     if (m_worker.joinable())
         m_worker.join();
     SetEphemeralProcess(NULL);
-    if (m_chainCancel)
+    if (m_cancelEvent)
     {
-        CloseHandle(m_chainCancel);
-        m_chainCancel = NULL;
+        CloseHandle(m_cancelEvent);
+        m_cancelEvent = NULL;
     }
 }
 
@@ -506,16 +507,16 @@ void LatencyProbeSession::StartChainProbe(const std::wstring& coreExePath, const
 {
     CancelAndJoin();
     m_cancelled.store(false);
-    m_chainCancel = CreateEventW(NULL, TRUE, FALSE, NULL);
+    m_cancelEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     m_worker = std::thread([this, coreExePath, runtimeDir, requests = std::move(requests), onItem, onCompleted]() {
         for (const auto& request : requests)
         {
             if (m_cancelled.load()) break;
             ChainProbeMeasurement result;
-            if (m_chainCancel && request.measure)
+            if (m_cancelEvent && request.measure)
             {
                 if (request.managed.empty())
-                    result = request.measure({}, m_chainCancel);
+                    result = request.measure({}, m_cancelEvent);
                 else
                 {
                     SessionEndpoint endpoint;
@@ -538,7 +539,7 @@ void LatencyProbeSession::StartChainProbe(const std::wstring& coreExePath, const
                             [this](HANDLE process) { SetEphemeralProcess(process); }, sidecar, path, verifyRoute))
                     {
                         if (!m_cancelled.load())
-                            result = request.measure(endpoint, m_chainCancel);
+                            result = request.measure(endpoint, m_cancelEvent);
                         SetEphemeralProcess(NULL);
                         sidecar.Stop();
                         CleanProbeFiles(path, true);
@@ -564,17 +565,20 @@ void LatencyProbeSession::StartSubscriptionProbe(
 {
     CancelAndJoin();
     m_cancelled.store(false);
+    m_cancelEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     m_worker = std::thread([this, coreExePath, runtimeDir, cacheFilePathUtf8,
         liveApiPort, liveApiSecret, nodeNames, delayTimeoutMs, onItemResult, onCompleted]() {
         bool probed = false;
-        if (liveApiPort != 0 && !liveApiSecret.empty() && MihomoApi::CheckVersion(liveApiPort, liveApiSecret, 500))
+        if (m_cancelEvent && liveApiPort != 0 && !liveApiSecret.empty() &&
+            MihomoApi::CheckVersion(liveApiPort, liveApiSecret, 500))
         {
             RunConcurrentProxyDelayPool(
-                liveApiPort, liveApiSecret, "sub", nodeNames, delayTimeoutMs, m_cancelled, onItemResult);
+                liveApiPort, liveApiSecret, "sub", nodeNames, delayTimeoutMs,
+                m_cancelled, m_cancelEvent, onItemResult);
             probed = true;
         }
-        else if (!m_cancelled.load())
+        else if (m_cancelEvent && !m_cancelled.load())
         {
             const uint16_t apiPort = GetFreeLocalPort();
             std::string apiSecret;
@@ -589,7 +593,8 @@ void LatencyProbeSession::StartSubscriptionProbe(
                         [this](HANDLE h) { SetEphemeralProcess(h); }, sidecar, probePath))
                 {
                     RunConcurrentProxyDelayPool(
-                        apiPort, apiSecret, "sub", nodeNames, delayTimeoutMs, m_cancelled, onItemResult);
+                        apiPort, apiSecret, "sub", nodeNames, delayTimeoutMs,
+                        m_cancelled, m_cancelEvent, onItemResult);
                     probed = true;
                     SetEphemeralProcess(NULL);
                     sidecar.Stop();
@@ -616,6 +621,7 @@ void LatencyProbeSession::StartCustomMihomoProbe(
 {
     CancelAndJoin();
     m_cancelled.store(false);
+    m_cancelEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     m_worker = std::thread([this, coreExePath, runtimeDir, entries, delayTimeoutMs, onItemResult, onCompleted]() {
         std::vector<std::string> names;
@@ -627,7 +633,7 @@ void LatencyProbeSession::StartCustomMihomoProbe(
         const uint16_t apiPort = GetFreeLocalPort();
         std::string apiSecret;
         std::string probeConfig;
-        if (apiPort != 0 && GenerateRandomHex(16, apiSecret) &&
+        if (m_cancelEvent && apiPort != 0 && GenerateRandomHex(16, apiSecret) &&
             BuildMihomoCustomDelayProbeConfig(entries, apiPort, apiSecret, probeConfig))
         {
             CoreSidecar sidecar;
@@ -637,7 +643,8 @@ void LatencyProbeSession::StartCustomMihomoProbe(
                     [this](HANDLE h) { SetEphemeralProcess(h); }, sidecar, probePath))
             {
                 RunConcurrentProxyDelayPool(
-                    apiPort, apiSecret, std::string(), names, delayTimeoutMs, m_cancelled, onItemResult);
+                    apiPort, apiSecret, std::string(), names, delayTimeoutMs,
+                    m_cancelled, m_cancelEvent, onItemResult);
                 probed = true;
                 SetEphemeralProcess(NULL);
                 sidecar.Stop();

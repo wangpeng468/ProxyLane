@@ -82,6 +82,14 @@ BOOL CProxySettings::GetProxySettings(LPProxySettingsInfo lpPSI)
 	return FALSE;
 }
 
+BOOL CProxySettings::GetProcessProfile(DWORD pid, ULONGLONG created, LPProxySettingsInfo settings,
+	LPProxyTimezonePayload timezone, DWORD* language)
+{
+	for (auto provider = m_pNext; provider; provider = provider->m_pNext)
+		if (provider->GetProcessProfile(pid, created, settings, timezone, language)) return TRUE;
+	return FALSE;
+}
+
 BOOL CProxySettings::IsSystemProxyIsolationEnabled()
 {
 	for (IProxySettings* p = m_pNext; p; p = p->m_pNext)

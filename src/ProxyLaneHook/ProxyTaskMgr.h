@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "structinfo.h"
+#include <set>
 #include "TcpProxyTask.h"
 #include "UdpProxyTask.h"
 #include "TimerQueue.h"
@@ -48,6 +49,7 @@ public:
 
 	DWORD PrepareReconnect(BOOL decrypt) override;
     void CompleteReconnect(BOOL disconnect) override;
+	void DisconnectProcess(DWORD pid, ULONGLONG created) override;
     VOID RemoveAllTasks();
 
 	void EnumTask(IProxyTaskMgr *pCallBack);
@@ -76,6 +78,7 @@ public:
 	INT  KillTasks(LPPRCClient lpPRCClient);
 	VOID RemoveAllTasks();
 	VOID RemoveTask(CUdpProxyTask* pTask);
+	void DisconnectProcess(DWORD pid, ULONGLONG created) override;
 
 	void EnumTask(IProxyTaskMgr *pCallBack);
 	virtual BOOL GetTaskCount(DWORD *pCount);
@@ -92,6 +95,7 @@ private:
 	VOID RegisterRoutePort(const LPPRCClient lpPRCClient);
 	VOID ClearTaskPortStates(CUdpProxyTask *pTask);
 	CTSList<CUdpProxyTask*> m_tasklist;
+	std::set<std::pair<DWORD, ULONGLONG>> m_disconnectProcesses;
 
 
 	UDPLocalProxyAddrInfo m_PortState[0x10000];

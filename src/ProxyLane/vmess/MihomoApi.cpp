@@ -39,6 +39,30 @@ private:
     bool m_ok = false;
 };
 
+struct RequestSocket
+{
+    SOCKET socket;
+    WSAEVENT readyEvent = WSA_INVALID_EVENT;
+
+    ~RequestSocket()
+    {
+        closesocket(socket);
+        if (readyEvent != WSA_INVALID_EVENT)
+            WSACloseEvent(readyEvent);
+    }
+
+    bool WaitForIo(HANDLE cancelEvent, DWORD timeoutMs) const
+    {
+        if (readyEvent == WSA_INVALID_EVENT || WSAGetLastError() != WSAEWOULDBLOCK)
+            return false;
+        const HANDLE events[] = { cancelEvent, readyEvent };
+        if (WaitForMultipleObjects(_countof(events), events, FALSE, timeoutMs) != WAIT_OBJECT_0 + 1)
+            return false;
+        WSANETWORKEVENTS networkEvents = {};
+        return WSAEnumNetworkEvents(socket, readyEvent, &networkEvents) == 0;
+    }
+};
+
 std::string UrlEncodePathSegment(const std::string& s)
 {
     static const char kHex[] = "0123456789ABCDEF";
@@ -64,15 +88,20 @@ std::string UrlEncodePathSegment(const std::string& s)
     return out;
 }
 
-bool SendAll(SOCKET s, const char* data, size_t len)
+bool SendAll(const RequestSocket& connection, const char* data, size_t len,
+    HANDLE cancelEvent, DWORD timeoutMs)
 {
     size_t sent = 0;
     while (sent < len)
     {
         const int chunk = static_cast<int>((len - sent) > 65536 ? 65536 : (len - sent));
-        const int rc = send(s, data + sent, chunk, 0);
+        const int rc = send(connection.socket, data + sent, chunk, 0);
         if (rc <= 0)
+        {
+            if (rc == SOCKET_ERROR && connection.WaitForIo(cancelEvent, timeoutMs))
+                continue;
             return false;
+        }
         sent += static_cast<size_t>(rc);
     }
     return true;
@@ -87,7 +116,8 @@ bool HttpRequestLoopback(
     int& outStatusCode,
     std::string& outResponseBody,
     std::string& outError,
-    DWORD timeoutMs)
+    DWORD timeoutMs,
+    HANDLE cancelEvent = NULL)
 {
     outStatusCode = 0;
     outResponseBody.clear();
@@ -112,6 +142,7 @@ bool HttpRequestLoopback(
         outError = "Failed to create loopback socket.";
         return false;
     }
+    RequestSocket connection{ s };
 
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
@@ -148,16 +179,33 @@ bool HttpRequestLoopback(
 
     if (!connected)
     {
-        closesocket(s);
         outError = "Failed to connect to mihomo controller API.";
         return false;
     }
-
-    nonBlocking = 0;
-    ioctlsocket(s, FIONBIO, &nonBlocking);
     const DWORD rwTimeout = timeoutMs > 0 ? timeoutMs : 3000;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
+    if (cancelEvent)
+    {
+        if (WaitForSingleObject(cancelEvent, 0) == WAIT_OBJECT_0)
+        {
+            outError = "Mihomo delay request cancelled.";
+            return false;
+        }
+        // A blocking recv can outlive shutdown on Windows.
+        connection.readyEvent = WSACreateEvent();
+        if (connection.readyEvent == WSA_INVALID_EVENT ||
+            WSAEventSelect(s, connection.readyEvent, FD_READ | FD_WRITE | FD_CLOSE) == SOCKET_ERROR)
+        {
+            outError = "Failed to watch the mihomo controller socket.";
+            return false;
+        }
+    }
+    else
+    {
+        nonBlocking = 0;
+        ioctlsocket(s, FIONBIO, &nonBlocking);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
+    }
 
     std::string req;
     req.reserve(256 + body.size());
@@ -178,9 +226,8 @@ bool HttpRequestLoopback(
     if (!body.empty())
         req += body;
 
-    if (!SendAll(s, req.data(), req.size()))
+    if (!SendAll(connection, req.data(), req.size(), cancelEvent, rwTimeout))
     {
-        closesocket(s);
         outError = "Failed to send request to mihomo controller API.";
         return false;
     }
@@ -202,13 +249,12 @@ bool HttpRequestLoopback(
         }
         else
         {
-            closesocket(s);
+            if (connection.WaitForIo(cancelEvent, rwTimeout))
+                continue;
             outError = "Timed out or failed reading mihomo controller API response.";
             return false;
         }
     }
-    closesocket(s);
-
     const size_t headerEnd = rawResp.find("\r\n\r\n");
     if (headerEnd == std::string::npos)
     {
@@ -282,7 +328,8 @@ bool MeasureDelayAtPath(
     const std::string& path,
     DWORD delayTimeoutMs,
     int& outDelayMs,
-    std::string& outError)
+    std::string& outError,
+    HANDLE cancelEvent)
 {
     outDelayMs = -1;
     outError.clear();
@@ -290,7 +337,8 @@ bool MeasureDelayAtPath(
     int status = 0;
     std::string respBody;
     const DWORD httpTimeout = delayTimeoutMs + 3000;
-    if (!HttpRequestLoopback(apiPort, "GET", path, secret, std::string(), status, respBody, outError, httpTimeout))
+    if (!HttpRequestLoopback(apiPort, "GET", path, secret, std::string(), status, respBody, outError,
+        httpTimeout, cancelEvent))
         return false;
 
     if (status == 408 || status == 504)
@@ -485,7 +533,8 @@ bool MeasureProxyDelay(
     const std::string& testUrl,
     DWORD delayTimeoutMs,
     int& outDelayMs,
-    std::string& outError)
+    std::string& outError,
+    HANDLE cancelEvent)
 {
     if (proxyName.empty())
     {
@@ -501,7 +550,7 @@ bool MeasureProxyDelay(
         "/proxies/" + UrlEncodePathSegment(proxyName) + "/delay" +
         "?timeout=" + std::to_string(effectiveDelayTimeout) +
         "&url=" + UrlEncodePathSegment(effectiveUrl);
-    return MeasureDelayAtPath(apiPort, secret, path, effectiveDelayTimeout, outDelayMs, outError);
+    return MeasureDelayAtPath(apiPort, secret, path, effectiveDelayTimeout, outDelayMs, outError, cancelEvent);
 }
 
 bool MeasureProviderProxyDelay(
@@ -512,7 +561,8 @@ bool MeasureProviderProxyDelay(
     const std::string& testUrl,
     DWORD delayTimeoutMs,
     int& outDelayMs,
-    std::string& outError)
+    std::string& outError,
+    HANDLE cancelEvent)
 {
     if (providerName.empty() || proxyName.empty())
     {
@@ -528,7 +578,7 @@ bool MeasureProviderProxyDelay(
         "/providers/proxies/" + UrlEncodePathSegment(providerName) + "/" +
         UrlEncodePathSegment(proxyName) + "/healthcheck?url=" + UrlEncodePathSegment(effectiveUrl) +
         "&timeout=" + std::to_string(effectiveDelayTimeout);
-    return MeasureDelayAtPath(apiPort, secret, path, effectiveDelayTimeout, outDelayMs, outError);
+    return MeasureDelayAtPath(apiPort, secret, path, effectiveDelayTimeout, outDelayMs, outError, cancelEvent);
 }
 
 } // namespace MihomoApi

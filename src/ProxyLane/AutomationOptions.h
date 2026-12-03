@@ -19,6 +19,7 @@ enum AutomationExitCode
 };
 
 enum class LaunchProxyMode { Named, Unified, Fixed };
+enum class FixedProxyOperation { None, Query, Change = 3 };
 
 struct LaunchProxyTarget
 {
@@ -43,6 +44,8 @@ struct AutomationOptions
 	CString profileName;
 	LaunchProxyMode proxyMode = LaunchProxyMode::Named;
 	LaunchProxyTarget proxyTarget;
+	FixedProxyOperation fixedOperation = FixedProxyOperation::None;
+	LaunchProxyTarget fixedTarget;
 	CString recentProfileId;
 	CString targetPath;
 	CString applicationName;

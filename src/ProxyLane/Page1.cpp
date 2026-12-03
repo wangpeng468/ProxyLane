@@ -28,6 +28,7 @@
 #include "vmess\VmessLogDialog.h"
 #include "vmess\VmessUiHelpers.h"
 #include "ProxyBadgeGeometry.h"
+#include "ProcessActions.h"
 #include "ProxyOptionPreset.h"
 #include <vector>
 #include <shlwapi.h>
@@ -405,14 +406,6 @@ BOOL CPage1::OnInitDialog()
 			const std::wstring configRoot(static_cast<LPCWSTR>(cfgDir));
 			opts.runtimeDir = configRoot + L"\\core-runtime";
 			opts.sessionStorePath = configRoot + L"\\vmess-session.json";
-			if (theApp.IsFixedProxyHost())
-			{
-				const CString key = CProfileCommandBroker::RuntimeDirectoryKey(theApp.GetAutomationOptions());
-				if (key.IsEmpty()) return FALSE;
-				// Mihomo resolves the shared subscription directory beside its own runtime directory.
-				opts.runtimeDir += L"-fixed-" + std::wstring(static_cast<LPCWSTR>(key));
-				opts.sessionStorePath = opts.runtimeDir + L"\\vmess-session.json";
-			}
 		}
 		m_vmessCore.reset(new Vmess::CoreManager(opts));
 		HWND hwnd = m_hWnd;
@@ -531,7 +524,7 @@ void CPage1::UpdateWorkflowCard()
 {
 	// Only the "apps need attention" marker of the navigation remains.
 	if (g_MainTab)
-		g_MainTab->SetPageAttention(CMainTab::PAGE_APPLICATIONS, m_proxyController.IsRunning());
+		g_MainTab->SetPageAttention(CMainTab::PAGE_APPLICATIONS, IsProxyRunning());
 }
 
 void CPage1::LayoutSettingsPage()
@@ -1034,11 +1027,26 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 		return FALSE;
 
 	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
-	if (!m_runtimeSettingsValid || m_switchingChainTransport ||
+	const auto fixed = m_fixedRoutes.find({pPRCC->dwPid, pPRCC->processCreateTime});
+	if (fixed != m_fixedRoutes.end())
+	{
+		if (fixed->second->isChain && pPRCC->sType == SOCK_DGRAM) return FALSE;
+		const auto& route = *fixed->second;
+		*lpPI = route.proxy;
+		if (route.stopped) return TRUE;
+		if (route.core)
+		{
+			const auto state = route.core->manager->GetSnapshot();
+			if (state.state != Vmess::CoreState::Ready || !state.endpoint.IsValid()) return FALSE;
+			lpPI->nProxyPort = state.endpoint.port;
+			lpPI->strProxyUser = VmessUi::FromUtf8(state.endpoint.user);
+			lpPI->strProxyPass = VmessUi::FromUtf8(state.endpoint.pass);
+		}
+	}
+	else if (!m_runtimeSettingsValid || m_switchingChainTransport ||
 		(m_runtimeIsChain && (m_runtimeRouteChanging || pPRCC->sType == SOCK_DGRAM)))
 		return FALSE;
-
-	*lpPI = m_ProxyInfo;
+	else *lpPI = m_ProxyInfo;
 	if (!m_tunFakeIpNotified && lpPI->GetProxyType() != PROXYTYPE_NOPROXY &&
 		TunConflict::FakeIp(ntohl(pPRCC->dstAddr.GetdwIP())) &&
 		::PostMessage(m_hWnd, TunConflict::RouteChanged, 0, 1))
@@ -1056,7 +1064,9 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 	}
 
 	// 目标地址过滤：按 UI 配置决定本连接是走代理还是直连（NOPROXY）
-	if (!g_TargetInjectFilter.patterns.empty())
+	const auto& patterns = fixed != m_fixedRoutes.end() ? fixed->second->targetPatterns : g_TargetInjectFilter.patterns;
+	const int filterMode = fixed != m_fixedRoutes.end() ? fixed->second->targetFilterMode : g_TargetInjectFilter.nMode;
+	if (!patterns.empty())
 	{
 		// 构造匹配 key：与日志一致 —— 有 hostname 用 hostname:port，否则 ip:port
 		CString strKey;
@@ -1087,9 +1097,8 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 		}
 
 		BOOL bMatched = FALSE;
-		for (size_t i = 0; i < g_TargetInjectFilter.patterns.size(); i++)
+		for (const auto& pat : patterns)
 		{
-			CString pat = g_TargetInjectFilter.patterns[i];
 #ifdef _UNICODE
 			if (PathMatchSpecW(strKey, pat))
 #else
@@ -1102,7 +1111,7 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 		}
 
 		// BYPASS 模式：匹配的放行；PROXY 模式：仅匹配的走代理
-		BOOL bGoProxy = (g_TargetInjectFilter.nMode == TARGETFILTER_MODE_PROXY) ? bMatched : !bMatched;
+		BOOL bGoProxy = (filterMode == TARGETFILTER_MODE_PROXY) ? bMatched : !bMatched;
 		if (!bGoProxy)
 		{
 			// 放行连接使用独立的直连配置，不继承代理的加密传输设置
@@ -1110,14 +1119,18 @@ BOOL CPage1::GetProxyInfo(const LPPRCClient pPRCC, LPProxyInfo lpPI)
 		}
 	}
 
-	return !m_runtimeChainUnavailable || lpPI->GetProxyType() == PROXYTYPE_NOPROXY;
+	return fixed != m_fixedRoutes.end() || !m_runtimeChainUnavailable || lpPI->GetProxyType() == PROXYTYPE_NOPROXY;
 }
 
 BOOL CPage1::GetTcpProxyRoute(const LPPRCClient client, LPProxyInfo proxy, LPProxySettingsInfo settings,
 	LPProxyInfo chain, INT capacity, INT* count)
 {
 	CSingleLock lock(&m_runtimeLock, TRUE);
-	return IProxySettings::GetTcpProxyRoute(client, proxy, settings, chain, capacity, count);
+	if (!client || !GetProxyInfo(client, proxy)) return FALSE;
+	if (!GetProcessProfile(client->dwPid, client->processCreateTime, settings, nullptr, nullptr) &&
+		!GetProxySettings(settings)) return FALSE;
+	*count = proxy->GetProxyType() == PROXYTYPE_NOPROXY ? 0 : GetProxyChain(client, chain, capacity);
+	return TRUE;
 }
 
 INT CPage1::GetProxyChain(const LPPRCClient pPRCC, LPProxyInfo lpHops, INT nCapacity)
@@ -1127,6 +1140,14 @@ INT CPage1::GetProxyChain(const LPPRCClient pPRCC, LPProxyInfo lpHops, INT nCapa
 	if (!pPRCC)
 		return 0;
 	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
+	const auto fixed = m_fixedRoutes.find({pPRCC->dwPid, pPRCC->processCreateTime});
+	if (fixed != m_fixedRoutes.end())
+	{
+		const auto& chain = fixed->second->chain;
+		const INT size = static_cast<INT>(chain.size());
+		if (lpHops && nCapacity >= size) std::copy(chain.begin(), chain.end(), lpHops);
+		return size;
+	}
 	if (pPRCC->sType != SOCK_STREAM && !DohPolicy::Intercept(*pPRCC, m_ProxyInfo)) return 0;
 	if (!m_runtimeSettingsValid || m_runtimeChain.size() < 2)
 		return 0;
@@ -1146,6 +1167,20 @@ BOOL CPage1::GetProxySettings(LPProxySettingsInfo lpPSI)
 		return FALSE;
 
 	*lpPSI = m_runtimeSettings;
+	return TRUE;
+}
+
+BOOL CPage1::GetProcessProfile(DWORD pid, ULONGLONG created, LPProxySettingsInfo settings,
+	LPProxyTimezonePayload timezone, DWORD* language)
+{
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	const auto it = m_fixedRoutes.find({pid, created});
+	if (it == m_fixedRoutes.end()) return FALSE;
+	auto& route = *it->second;
+	if (timezone || language) route.RefreshAutoProfile();
+	if (settings) *settings = route.settings;
+	if (timezone) *timezone = route.timezone;
+	if (language) *language = route.language;
 	return TRUE;
 }
 
@@ -1535,11 +1570,9 @@ void CPage1::OnBnClickedOk()
 
 BOOL CPage1::StartProxyFromUi()
 {
-	if (theApp.IsFixedProxyHost())
-		return StartAutomationProxy(theApp.GetAutomationOptions()) == AUTOMATION_EXIT_SUCCESS;
 	// Explicit enable buttons and tray actions remember the startup profile;
 	// automation and application launches use StartProxy directly.
-	if (m_proxyController.IsRunning())
+	if (IsProxyRunning())
 		return TRUE;
 	if (!StartProxy(TRUE))
 		return FALSE;
@@ -1574,14 +1607,11 @@ BOOL CPage1::SelectSavedProfile(CfgProxyItem& item)
 
 int CPage1::StartAutomationProxy(const AutomationOptions& options)
 {
-	const BOOL running = IsProxyRunning();
-	if (running && options.proxyMode != LaunchProxyMode::Fixed) return AUTOMATION_EXIT_SUCCESS;
+	if (IsProxyRunning()) return AUTOMATION_EXIT_SUCCESS;
 	LaunchProxyTarget target = options.proxyTarget;
 	auto lookup = AppProxyBinding::Lookup::Missing;
 	if (options.proxyMode == LaunchProxyMode::Unified)
 		lookup = AppProxyBinding::ReadUnified(target);
-	else if (options.proxyMode == LaunchProxyMode::Fixed)
-		lookup = AppProxyBinding::Lookup::Found;
 
 	if (lookup == AppProxyBinding::Lookup::Invalid) return AUTOMATION_EXIT_ROUTE_INVALID;
 	if (lookup == AppProxyBinding::Lookup::Found)
@@ -1589,21 +1619,6 @@ int CPage1::StartAutomationProxy(const AutomationOptions& options)
 		CfgProxyItem item{};
 		if (!AppProxyBinding::LoadProfile(target, item))
 			return AUTOMATION_EXIT_ROUTE_INVALID;
-		if (running)
-		{
-			if (g_MainTab->GetRunningRecentProfileId() != target.profileId ||
-				m_lastRunningSubNodeName != target.node) return AUTOMATION_EXIT_ROUTE_INVALID;
-			if (item.bSubscription)
-			{
-				std::vector<Vmess::SubscriptionNode> nodes;
-				CString unused;
-				if (!GetSubscriptionNodesForProfile(item.strName, nodes, unused) ||
-					std::count_if(nodes.begin(), nodes.end(), [&](const Vmess::SubscriptionNode& node) {
-						return node.name == item.subscription.selectedNode;
-					}) != 1) return AUTOMATION_EXIT_ROUTE_INVALID;
-			}
-			return AUTOMATION_EXIT_SUCCESS;
-		}
 		if (!SelectSavedProfile(item)) return AUTOMATION_EXIT_ROUTE_INVALID;
 		if (item.bSubscription)
 		{
@@ -1638,7 +1653,332 @@ CString CPage1::RunningProxyLabel() const
 	return m_lastRunningProfileName + L" / " + m_lastRunningSubNodeName;
 }
 
-bool CPage1::ChooseFixedProxy(LaunchProxyTarget& target)
+void FixedRuntimeRoute::RefreshAutoProfile()
+{
+	if ((!autoTimezone && !autoLanguage) || proxy.GetProxyType() == PROXYTYPE_NOPROXY) return;
+	if (const auto result = autoProfile.Take())
+	{
+		if (autoTimezone && result->value.zone.enabled) timezone = result->value.zone;
+		if (autoLanguage) language = result->value.language;
+		autoProfileExpires = GetTickCount() + 30UL * 60 * 1000;
+	}
+	if (autoProfileExpires && static_cast<LONG>(autoProfileExpires - GetTickCount()) > 0) return;
+	if (autoTimezone) timezone.enabled = FALSE;
+	if (autoLanguage) language = PROXY_LANGUAGE_SYSTEM;
+	const auto routeProxy = proxy;
+	const auto routeChain = chain;
+	const bool wantZone = autoTimezone, wantLanguage = autoLanguage;
+	autoProfile.Request([routeProxy, routeChain, wantZone, wantLanguage](TimezoneProbe::Result& result) {
+		result = TimezoneProbe::QueryViaProxy(routeProxy, &routeChain, wantZone, wantLanguage);
+		return result.zone.enabled || result.language != PROXY_LANGUAGE_SYSTEM;
+	});
+}
+
+FixedRuntimeCore::~FixedRuntimeCore()
+{
+	manager.reset();
+	if (!directory.IsEmpty())
+	{
+		DeleteFile(directory + L"\\cache.db");
+		RemoveDirectory(directory);
+	}
+}
+
+bool CPage1::ChangeFixedRuntimeRoute(const LaunchProxyTarget& target,
+	const std::vector<std::pair<DWORD, ULONGLONG>>& processes, const InstalledApplications::Application& application)
+{
+	if (processes.empty()) return true;
+	std::shared_ptr<FixedRuntimeRoute> route;
+	if (PrepareFixedRuntimeRoute(target, route) != AUTOMATION_EXIT_SUCCESS) return false;
+	route->application = application;
+	return ApplyFixedRuntimeRoute(route, processes);
+}
+
+std::shared_ptr<FixedRuntimeRoute> CPage1::GetFixedRuntimeRoute(DWORD pid, ULONGLONG created)
+{
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	const auto route = m_fixedRoutes.find({pid, created});
+	return route == m_fixedRoutes.end() ? nullptr : route->second;
+}
+
+bool CPage1::ChangeBadgeFixedRoute(DWORD pid, ULONGLONG created, const LaunchProxyTarget* target)
+{
+	const auto old = GetFixedRuntimeRoute(pid, created);
+	if (!old || (!target && old->stopped)) return false;
+	const auto& application = old->application;
+	std::shared_ptr<FixedRuntimeRoute> route;
+	if (target)
+	{
+		if (PrepareFixedRuntimeRoute(*target, route) != AUTOMATION_EXIT_SUCCESS) return false;
+		if (!AppProxyBinding::Save(application, target, {LaunchProxyTarget{}})) return false;
+	}
+	else
+	{
+		route = std::make_shared<FixedRuntimeRoute>();
+		route->target = old->target;
+		route->label = old->label;
+		route->detail = old->detail;
+		route->settings = old->settings;
+		route->settings.bRedirectPrivateDNS = FALSE;
+		route->timezone = old->timezone;
+		route->language = old->language;
+		route->childPatterns = old->childPatterns;
+		route->childFilterMode = old->childFilterMode;
+		route->stopped = true;
+	}
+	route->application = application;
+	std::vector<std::pair<DWORD, ULONGLONG>> processes;
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		for (const auto& entry : m_fixedRoutes)
+		{
+			const auto& other = entry.second->application;
+			const bool sameApp = application.IsPackaged() ?
+				application.aumid.CompareNoCase(other.aumid) == 0 :
+				!application.path.IsEmpty() && application.path.CompareNoCase(other.path) == 0;
+			if (entry.second == old || sameApp) processes.push_back(entry.first);
+		}
+	}
+	const bool applied = ApplyFixedRuntimeRoute(route, processes);
+	if (applied && target) g_MainTab->GetPage3()->PostMessage(WM_RECENT_APPLICATIONS_CHANGED);
+	return applied;
+}
+
+bool CPage1::ApplyFixedRuntimeRoute(const std::shared_ptr<FixedRuntimeRoute>& route,
+	const std::vector<std::pair<DWORD, ULONGLONG>>& processes)
+{
+	auto* reception = g_GlobalProxy ? g_GlobalProxy->GetPRCInstance() : nullptr;
+	if (!reception) return false;
+	std::vector<std::shared_ptr<FixedRuntimeRoute>> previous;
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		for (const auto& process : processes)
+		{
+			auto& current = m_fixedRoutes[process];
+			previous.push_back(std::move(current));
+			current = route;
+		}
+	}
+	for (int type = 0; type < 2; ++type)
+		if (auto* manager = reception->GetPTMInstance(type))
+			for (const auto& process : processes) manager->DisconnectProcess(process.first, process.second);
+	if (auto* window = AfxGetMainWnd()) window->PostMessage(WM_PROXY_STATUS_CHANGED);
+	return true;
+}
+
+int CPage1::PrepareFixedRuntimeRoute(const LaunchProxyTarget& target, std::shared_ptr<FixedRuntimeRoute>& prepared)
+{
+	CfgProxyItem item{};
+	if (!AppProxyBinding::LoadProfile(target, item)) return AUTOMATION_EXIT_ROUTE_INVALID;
+	ProxyInfo proxy = item.pi;
+	ProxyChain chain;
+	Vmess::CoreTarget managed;
+	bool needsCore = item.bVmess || item.bSubscription;
+	if (item.bChain)
+	{
+		ResolvedProxyChain resolved;
+		CString error, name;
+		if (!m_profileStore.ResolveProfileChain(item, resolved, error, name)) return AUTOMATION_EXIT_ROUTE_INVALID;
+		needsCore = !resolved.managed.empty();
+		if (needsCore)
+		{
+			managed.kind = Vmess::CoreTarget::Kind::Chain;
+			managed.chain = std::move(resolved.managed);
+			const auto identity = Vmess::ChainRouteIdentity(managed.chain);
+			if (!Vmess::ComputeBufferSha256Hex(identity.data(), identity.size(), managed.chainIdentity)) return AUTOMATION_EXIT_ROUTE_INVALID;
+		}
+		else { chain = std::move(resolved.native); proxy = chain.front(); }
+	}
+	else if (item.bVmess) managed = Vmess::CoreTarget::FromVmess(item.vmess);
+	else if (item.bSubscription)
+	{
+		std::vector<Vmess::SubscriptionNode> nodes;
+		CString ignored;
+		if (!GetSubscriptionNodesForProfile(item.strName, nodes, ignored) ||
+			std::count_if(nodes.begin(), nodes.end(), [&](const Vmess::SubscriptionNode& node) {
+				return node.name == item.subscription.selectedNode;
+			}) != 1) return AUTOMATION_EXIT_ROUTE_INVALID;
+		const CString root = ConfigStorage::Directory(ConfigStorage::Path());
+		const auto path = Vmess::GetSubscriptionCachePath((LPCWSTR)root, item.subscription.id);
+		managed = Vmess::CoreTarget::FromSubscription(VmessUi::ToUtf8(path.c_str()), item.subscription.selectedNode);
+	}
+	else if (proxy.GetProxyType() == PROXYTYPE_SSH)
+	{
+		if (!SshProfile::Encode(item.strTransportPsk, proxy.strTransportPsk.szbuf)) return AUTOMATION_EXIT_ROUTE_INVALID;
+	}
+	else if (item.nTransportMode == PROXY_TRANSPORT_GONC_TLS_PSK)
+	{
+		if (!ProxySupportsOptionalModules() || !SshProfile::Encode(item.strTransportPsk, proxy.strTransportPsk.szbuf)) return AUTOMATION_EXIT_ROUTE_INVALID;
+		proxy.reserved = PROXY_TRANSPORT_GONC_TLS_PSK;
+	}
+	proxy.dohEnabled = item.dnsOpt == PSI_DNSOPT_DOH;
+	proxy.dohBlockIPv6 = item.bBlockIPv6;
+	if (proxy.dohEnabled)
+	{
+		std::vector<_SockAddr> endpoints;
+		if (!ProxySupportsOptionalModules() || (!needsCore && proxy.GetProxyType() == PROXYTYPE_NOPROXY) ||
+			!DohPolicy::Parse(CStringA(item.strDohUrl), CStringA(item.strDohBootstrap), item.bBlockIPv6 != FALSE, endpoints)) return AUTOMATION_EXIT_ROUTE_INVALID;
+		proxy.dohUrl = item.strDohUrl;
+		proxy.dohBootstrap = item.strDohBootstrap;
+	}
+	auto route = std::make_shared<FixedRuntimeRoute>();
+	if (needsCore)
+	{
+		std::string identity;
+		if (item.bSubscription)
+		{
+			std::string cacheDigest;
+			if (!Vmess::ComputeFileSha256Hex(VmessUi::FromUtf8(managed.subscriptionCachePathUtf8).GetString(), cacheDigest))
+				return AUTOMATION_EXIT_ROUTE_INVALID;
+			identity = cacheDigest + managed.subscriptionNodeName;
+		}
+		else identity = item.bChain ? managed.chainIdentity : Vmess::SerializeNodeJson(managed.vmessNode);
+		TunConflict::ActiveAdapter adapter;
+		if (TunConflict::Read(adapter)) identity += "\n" + VmessUi::ToUtf8(adapter.outboundInterface);
+		std::string key;
+		if (!Vmess::ComputeBufferSha256Hex(identity.data(), identity.size(), key))
+			return AUTOMATION_EXIT_PROXY_START_FAILED;
+		{
+			CSingleLock lock(&m_runtimeLock, TRUE);
+			for (const auto& mapping : m_fixedRoutes)
+			{
+				const auto& core = mapping.second->core;
+				if (core && core->key == key && mapping.second->target.profileId == target.profileId &&
+					core->manager->IsReady())
+				{
+					route->core = core;
+					break;
+				}
+			}
+		}
+		Vmess::SessionEndpoint endpoint;
+		if (route->core) endpoint = route->core->manager->GetSnapshot().endpoint;
+		else
+		{
+			GUID id;
+			WCHAR suffix[40];
+			if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, _countof(suffix)))
+				return AUTOMATION_EXIT_PROXY_START_FAILED;
+			auto core = std::make_shared<FixedRuntimeCore>();
+			core->key = std::move(key);
+			core->directory = ConfigStorage::Directory(ConfigStorage::Path()) + L"\\core-runtime-app-" + suffix;
+			Vmess::CoreManagerOptions options;
+			options.runtimeDir = (LPCWSTR)core->directory;
+			core->manager.reset(new Vmess::CoreManager(std::move(options)));
+			const auto result = core->manager->StartOrSwitch(VmessUi::ToUtf8(item.strName), managed);
+			if (!result.ok) return AUTOMATION_EXIT_PROXY_START_FAILED;
+			endpoint = result.endpoint;
+			route->core = std::move(core);
+		}
+		proxy.reserved = PROXY_TRANSPORT_PLAIN;
+		proxy.strProxyType = L"SOCKS5";
+		proxy.strProxyHost = L"127.0.0.1";
+		proxy.nProxyPort = endpoint.port;
+		proxy.strProxyUser = VmessUi::FromUtf8(endpoint.user);
+		proxy.strProxyPass = VmessUi::FromUtf8(endpoint.pass);
+	}
+	if (!chain.empty()) chain.front() = proxy;
+	route->proxy = proxy;
+	route->chain = std::move(chain);
+	route->isChain = item.bChain != FALSE;
+	route->target = target;
+	route->label = target.node.IsEmpty() ? item.strName : target.node;
+	route->detail = AppProxyBinding::Description(target);
+	route->targetFilterMode = item.nTargetFilterMode;
+	SplitFilterPatterns(item.strTargetFilter, route->targetPatterns);
+	route->childFilterMode = item.nChildFilterMode;
+	SplitFilterPatterns(item.strChildFilter, route->childPatterns);
+	auto& settings = route->settings;
+	settings.bHookTCP = item.bHookTCP;
+	settings.bHookUDP = item.bHookUDP && !item.bChain && ProxyTransportPolicy::SupportsUdpProxy(proxy.GetProxyType());
+	settings.bBlockUDP = item.bBlockUDP || item.bChain;
+	settings.bBlockIPv6 = item.bBlockIPv6;
+	settings.bBlockPing = item.bBlockPing;
+	settings.bHookCreateProcess = item.bHookChildProcess;
+	settings.nDNSOption = item.dnsOpt;
+	settings.bHookLanIP = m_bHookLanIP;
+	settings.bDisableLLMNR = m_bDisableLLMNR;
+	settings.bDisableMDNS = m_bDisableMDNS;
+	settings.redirectDNSAddr.Clear();
+	settings.bRedirectPrivateDNS = item.bRedirectPrivateDNS && item.dnsOpt == PSI_DNSOPT_REMOTE &&
+		settings.redirectDNSAddr.SetIP(CStringA(item.strRedirectDNS)) &&
+		DnsRedirectPolicy::IsValidPublicResolver(settings.redirectDNSAddr);
+	route->timezone.version = PROXY_TIMEZONE_PAYLOAD_VERSION;
+	route->timezone.size = sizeof(route->timezone);
+	if (item.timezoneMode == TIMEZONE_MODE_MANUAL && !item.manualTimezoneKey.IsEmpty())
+		TimezoneCatalog::Load(item.manualTimezoneKey, route->timezone);
+	route->language = ManualProxyLanguage(item.languageOverrideMode, item.manualLanguageTag);
+	route->autoTimezone = item.timezoneMode == TIMEZONE_MODE_AUTO;
+	route->autoLanguage = item.languageOverrideMode == 1;
+	route->RefreshAutoProfile();
+
+	if (!m_proxyController.Start(this, g_MainTab->GetPage2(), g_MainTab->GetPage3()))
+		return AUTOMATION_EXIT_PROXY_START_FAILED;
+	prepared = std::move(route);
+	return AUTOMATION_EXIT_SUCCESS;
+}
+
+bool CPage1::SetFixedRuntimeRoute(DWORD pid, ULONGLONG created, const std::shared_ptr<FixedRuntimeRoute>& route)
+{
+	if (!pid || !created || !route) return false;
+	std::shared_ptr<FixedRuntimeRoute> previous;
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	auto& current = m_fixedRoutes[{pid, created}];
+	previous = std::move(current);
+	current = route;
+	return true;
+}
+
+bool CPage1::MatchesRuntimeRoute(DWORD pid, ULONGLONG created, const LaunchProxyTarget* target)
+{
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	const auto it = m_fixedRoutes.find({pid, created});
+	if (it == m_fixedRoutes.end()) return !target;
+	if (!target) return false;
+	const auto& actual = it->second->target;
+	return actual.profileId == target->profileId && actual.subscriptionId == target->subscriptionId &&
+		actual.node == target->node;
+}
+
+std::shared_ptr<FixedRuntimeRoute> CPage1::InheritFixedRuntimeRoute(DWORD pid, ULONGLONG created)
+{
+	if (!pid || !created) return {};
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	if (m_fixedRoutes.empty()) return {};
+	const auto own = m_fixedRoutes.find({pid, created});
+	if (own != m_fixedRoutes.end()) return own->second;
+	ProxyProcessIdentity::Snapshot snapshot;
+	if (!ProxyProcessIdentity::QuerySnapshot(snapshot)) return {};
+	for (const auto& child : snapshot.processes)
+	{
+		if (child.pid != pid || child.creationTime != created) continue;
+		const auto time = snapshot.creationTimes.find(child.parentPid);
+		if (time == snapshot.creationTimes.end() || time->second > created) return {};
+		const auto route = m_fixedRoutes.find({child.parentPid, time->second});
+		if (route == m_fixedRoutes.end()) return {};
+		m_fixedRoutes[{pid, created}] = route->second;
+		return route->second;
+	}
+	return {};
+}
+
+void CPage1::PruneFixedRuntimeRoutes()
+{
+	std::vector<std::shared_ptr<FixedRuntimeRoute>> removed;
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	if (m_fixedRoutes.empty()) return;
+	ProxyProcessIdentity::Snapshot snapshot;
+	if (!ProxyProcessIdentity::QuerySnapshot(snapshot)) return;
+	for (auto it = m_fixedRoutes.begin(); it != m_fixedRoutes.end(); )
+	{
+		const auto time = snapshot.creationTimes.find(it->first.first);
+		if (time != snapshot.creationTimes.end() && time->second == it->first.second) { ++it; continue; }
+		removed.push_back(it->second);
+		it = m_fixedRoutes.erase(it);
+	}
+}
+
+bool CPage1::ChooseFixedProxy(LaunchProxyTarget& target, const CString& notice, bool* restart)
 {
 	std::vector<CString> profiles;
 	if (!m_profileStore.ListNames(profiles) || profiles.empty()) return false;
@@ -1646,8 +1986,9 @@ bool CPage1::ChooseFixedProxy(LaunchProxyTarget& target)
 	if (!AppProxyBinding::LoadProfile(target, current))
 		current.strName = IsProxyRunning() ? m_lastRunningProfileName : GetSelectedProfileName();
 	const CString currentNode = target.node;
-	const UINT profileId = 100, nodeId = 101;
-	CExperienceDialog dialog(this, Localization::Get(L"app_proxy.fixed"), 410, 174);
+	const UINT profileId = 100, nodeId = 101, restartId = 102;
+	const int buttonY = notice.IsEmpty() ? 132 : 177;
+	CExperienceDialog dialog(this, Localization::Get(L"app_proxy.fixed"), 410, buttonY + 42);
 	HWND profileCombo = NULL, nodeCombo = NULL;
 	BOOL subscription = FALSE;
 	std::vector<CString> nodeNames;
@@ -1675,14 +2016,17 @@ bool CPage1::ChooseFixedProxy(LaunchProxyTarget& target)
 		::SendMessageW(nodeCombo, CB_SETCURSEL, selectedIndex >= 0 ? selectedIndex : 0, 0);
 		dialog.Enable(nodeId, subscription && !nodeNames.empty());
 		dialog.Enable(IDOK, !subscription || !nodeNames.empty());
+		if (restart) dialog.Enable(restartId, !subscription || !nodeNames.empty());
 	};
 	dialog.initialize = [&]() {
 		dialog.Add(L"STATIC", Localization::Get(L"app_proxy.profile"), 0, 0, 14, 12, 378, 19);
 		profileCombo = dialog.Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, profileId, 14, 34, 382, 176);
 		dialog.Add(L"STATIC", Localization::Get(L"app_proxy.node"), 0, 0, 14, 70, 378, 19);
 		nodeCombo = dialog.Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, nodeId, 14, 92, 382, 176);
-		dialog.Button(Localization::Get(L"app_proxy.apply"), IDOK, 216, 132, 84);
-		dialog.Button(Localization::Get(L"app_proxy.cancel"), IDCANCEL, 312, 132, 84);
+		if (!notice.IsEmpty()) dialog.Add(L"STATIC", notice, SS_NOPREFIX, 103, 14, 124, 382, 46);
+		if (restart) dialog.Button(Localization::Get(L"app_proxy.restart_apply"), restartId, 14, buttonY, 160);
+		dialog.Button(Localization::Get(L"app_proxy.apply"), IDOK, 216, buttonY, 84);
+		dialog.Button(Localization::Get(L"app_proxy.cancel"), IDCANCEL, 312, buttonY, 84);
 		int selected = 0;
 		for (size_t i = 0; i < profiles.size(); ++i)
 		{
@@ -1695,12 +2039,13 @@ bool CPage1::ChooseFixedProxy(LaunchProxyTarget& target)
 	CString chosenProfile, chosenNode;
 	dialog.command = [&](UINT id, UINT notification) {
 		if (id == profileId && notification == CBN_SELCHANGE) updateNodes();
-		if (id != IDOK || !dialog.GetDlgItem(IDOK)->IsWindowEnabled()) return false;
+		if ((id != IDOK && (id != restartId || !restart)) || !dialog.GetDlgItem(id)->IsWindowEnabled()) return false;
 		const auto index = static_cast<size_t>(::SendMessageW(profileCombo, CB_GETCURSEL, 0, 0));
 		const auto nodeIndex = static_cast<size_t>(::SendMessageW(nodeCombo, CB_GETCURSEL, 0, 0));
 		if (index >= profiles.size() || (subscription && nodeIndex >= nodeNames.size())) return true;
 		chosenProfile = profiles[index];
 		chosenNode = subscription ? nodeNames[nodeIndex] : CString();
+		if (restart) *restart = id == restartId;
 		dialog.EndDialog(IDOK);
 		return true;
 	};
@@ -2517,7 +2862,7 @@ void CPage1::SetProfileDirty(BOOL dirty)
 
 void CPage1::SetRuntimeDirty(BOOL dirty)
 {
-	m_runtimeDirty = m_proxyController.IsRunning() ? dirty : FALSE;
+	m_runtimeDirty = IsProxyRunning() ? dirty : FALSE;
 	if (!m_bIsTesting && m_staticTestProxy.GetSafeHwnd())
 		UpdateProxyTestStatus();
 	if (m_OK.GetSafeHwnd())
@@ -2898,7 +3243,7 @@ BOOL CPage1::ConfirmDiscardUnsavedChanges()
 BOOL CPage1::StartProxy(BOOL showErrors)
 {
 	if (m_tunDecision) return FALSE;
-	if (m_proxyController.IsRunning())
+	if (IsProxyRunning())
 		return TRUE;
 	if (!CanApplyChainToHookedApps(showErrors))
 		return FALSE;
@@ -3031,7 +3376,7 @@ BOOL CPage1::StartProxy(BOOL showErrors)
 			isVmess != FALSE, isVmess ? &vmessNode : NULL,
 			isSub != FALSE, runningProfileName, isSub ? &subNodeInfo : NULL,
 			proxyInfo, chain, runtimeSettings, m_chainMode ? &chainDetails : nullptr);
-		if (m_chainMode && !theApp.IsFixedProxyHost()) m_profileStore.RememberChain(runningProfileName);
+		if (m_chainMode) m_profileStore.RememberChain(runningProfileName);
 		ClearProxyRuntimeFailure();
 		pParent->SetRunningProfile(runningProfileName, TRUE);
 		RememberUnifiedProxy();
@@ -3084,7 +3429,7 @@ BOOL CPage1::GetTimezoneForProfile(LPCTSTR profileName, int& mode, CString& manu
 	manualKey.Empty();
 	if (!profileName || !profileName[0])
 		return FALSE;
-	if (m_proxyController.IsRunning() && g_MainTab &&
+	if (IsProxyRunning() && g_MainTab &&
 		g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0)
 	{
 		CSingleLock lock(const_cast<CCriticalSection*>(&m_runtimeLock), TRUE);
@@ -3111,7 +3456,7 @@ BOOL CPage1::SetTimezoneForProfile(LPCTSTR profileName, int mode, LPCTSTR manual
 		return FALSE;
 	if (!m_profileStore.SaveTimezoneSettings(profileName, mode, manualKey))
 		return FALSE;
-	const BOOL runningTarget = m_proxyController.IsRunning() && g_MainTab &&
+	const BOOL runningTarget = IsProxyRunning() && g_MainTab &&
 		g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0;
 	if (runningTarget)
 	{
@@ -3147,7 +3492,7 @@ BOOL CPage1::GetLanguageForProfile(const CString& profile, int& mode, CString& t
 	mode = 0;
 	tag.Empty();
 	if (profile.IsEmpty()) return FALSE;
-	if (m_proxyController.IsRunning() && g_MainTab &&
+	if (IsProxyRunning() && g_MainTab &&
 		g_MainTab->GetRunningProfileName().CompareNoCase(profile) == 0)
 	{
 		CSingleLock lock(&m_runtimeLock, TRUE);
@@ -3169,7 +3514,7 @@ BOOL CPage1::GetLanguageForProfile(const CString& profile, int& mode, CString& t
 BOOL CPage1::SetLanguageForProfile(const CString& profile, int mode, const CString& tag)
 {
 	if (!m_profileStore.SaveLanguageSettings(profile, mode, tag)) return FALSE;
-	if (m_proxyController.IsRunning() && g_MainTab &&
+	if (IsProxyRunning() && g_MainTab &&
 		g_MainTab->GetRunningProfileName().CompareNoCase(profile) == 0)
 	{
 		CSingleLock lock(&m_runtimeLock, TRUE);
@@ -3219,7 +3564,7 @@ BOOL CPage1::SetRuntimeLanguage(DWORD language, DWORD expires, ULONGLONG routeRe
 BOOL CPage1::GetRuntimeTimezoneRoute(ProxyInfo& proxy, ProxyChain& chain, ULONGLONG& revision) const
 {
 	CSingleLock runtimeLock(const_cast<CCriticalSection*>(&m_runtimeLock), TRUE);
-	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning() || m_runtimeRouteChanging || m_runtimeChainUnavailable)
+	if (!m_runtimeSettingsValid || !IsProxyRunning() || m_runtimeRouteChanging || m_runtimeChainUnavailable)
 		return FALSE;
 	proxy = m_ProxyInfo;
 	chain = m_runtimeChain;
@@ -3229,7 +3574,7 @@ BOOL CPage1::GetRuntimeTimezoneRoute(ProxyInfo& proxy, ProxyChain& chain, ULONGL
 
 BOOL CPage1::GetRunningChainExit(CString& chainName, CString& exitNode) const
 {
-	if (!m_lastRunningIsChain || !m_proxyController.IsRunning()) return FALSE;
+	if (!m_lastRunningIsChain || !IsProxyRunning()) return FALSE;
 	chainName = m_runningChainGroupName + L" / " + m_lastRunningProfileName;
 	if (!m_runningChainNodes.empty())
 		exitNode = m_runningChainNodes.back().name + L" · " + m_runningChainNodes.back().protocol;
@@ -3241,7 +3586,7 @@ BOOL CPage1::SetRuntimeTimezonePayload(const ProxyTimezonePayload& payload)
 	if (!IsValidTimezonePayload(payload))
 		return FALSE;
 	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
-	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning() || m_runtimeTimezoneMode != TIMEZONE_MODE_AUTO)
+	if (!m_runtimeSettingsValid || !IsProxyRunning() || m_runtimeTimezoneMode != TIMEZONE_MODE_AUTO)
 		return FALSE;
 	m_runtimeTimezone = payload;
 	return TRUE;
@@ -3250,7 +3595,7 @@ BOOL CPage1::SetRuntimeTimezonePayload(const ProxyTimezonePayload& payload)
 void CPage1::ResetRuntimeTimezoneForRouteChange()
 {
 	CSingleLock runtimeLock(&m_runtimeLock, TRUE);
-	if (!m_runtimeSettingsValid || !m_proxyController.IsRunning())
+	if (!m_runtimeSettingsValid || !IsProxyRunning())
 		return;
 	ZeroMemory(&m_runtimeTimezone, sizeof(m_runtimeTimezone));
 	m_runtimeTimezone.version = PROXY_TIMEZONE_PAYLOAD_VERSION;
@@ -3327,11 +3672,11 @@ private:
 bool CPage1::CanApplyChainToHookedApps(BOOL showErrors)
 {
 	if (!m_chainMode || m_lastRunningIsChain) return true;
-	IGlobalProxy* proxy = GetGlobalProxyInstance();
-	auto* registry = proxy ? proxy->GetProcessRegistry() : nullptr;
-	if (registry) registry->PruneExited();
-	const bool safe = registry && registry->SnapshotHooked(nullptr, 0) == 0;
-	if (proxy) ReleaseGlobalProxyInstance();
+	std::vector<_myPROCESSINFO> hooked;
+	const bool safe = g_MainTab->GetPage3()->GetRunningHookedProcesses(hooked) &&
+		std::none_of(hooked.begin(), hooked.end(), [this](const _myPROCESSINFO& process) {
+			return MatchesRuntimeRoute(process.pid, process.startTimeValue, nullptr);
+		});
 	if (!safe && showErrors)
 		MessageBox(Localization::Get(L"profile.chain_restart_apps"),
 			Localization::Get(L"apply.failed_title"), MB_ICONWARNING);
@@ -3340,8 +3685,7 @@ bool CPage1::CanApplyChainToHookedApps(BOOL showErrors)
 
 BOOL CPage1::ApplyRuntimeSettings()
 {
-	if (theApp.IsFixedProxyHost()) return FALSE;
-	if (m_tunDecision || !m_proxyController.IsRunning())
+	if (m_tunDecision || !IsProxyRunning())
 		return FALSE;
 
 	ProxyInfo proxyInfo;
@@ -3464,11 +3808,10 @@ BOOL CPage1::ApplyRuntimeSettings()
 
 BOOL CPage1::SwitchToSavedProfile(LPCTSTR profileName, BOOL hotSwitchIfRunning, BOOL startIfStopped)
 {
-	if (theApp.IsFixedProxyHost()) return FALSE;
 	if (!profileName || !profileName[0] || m_bIsTesting)
 		return FALSE;
 
-	const BOOL running = m_proxyController.IsRunning();
+	const BOOL running = IsProxyRunning();
 	if (running && hotSwitchIfRunning &&
 		g_MainTab && g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0 &&
 		!m_runtimeDirty && !m_profileDirty && GetRunningChainHealth() == ChainHealth::Ready)
@@ -3569,7 +3912,21 @@ void CPage1::OnBnClickedCancel()
 	StopProxy();
 }
 
-BOOL CPage1::StopProxy()
+void CPage1::DisconnectUnifiedProcesses()
+{
+	auto* reception = g_GlobalProxy ? g_GlobalProxy->GetPRCInstance() : nullptr;
+	std::vector<_myPROCESSINFO> processes;
+	if (!reception || !g_MainTab->GetPage3()->GetRunningHookedProcesses(processes)) return;
+	for (const auto& process : processes)
+	{
+		if (!MatchesRuntimeRoute(process.pid, process.startTimeValue, nullptr)) continue;
+		for (int type = 0; type < 2; ++type)
+			if (auto* manager = reception->GetPTMInstance(type))
+				manager->DisconnectProcess(process.pid, process.startTimeValue);
+	}
+}
+
+BOOL CPage1::StopProxy(bool shutdown)
 {
 	if (!m_proxyController.IsRunning())
 	{
@@ -3583,7 +3940,14 @@ BOOL CPage1::StopProxy()
 	CMainTab *pParent = g_MainTab;
 	CPage4 *pPage4 = pParent->GetPage4();
 
-	if (m_proxyController.Stop())
+	bool keepFixed = false;
+	if (!shutdown)
+	{
+		PruneFixedRuntimeRoutes();
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		keepFixed = !m_fixedRoutes.empty();
+	}
+	if (keepFixed || m_proxyController.Stop())
 	{
 		++m_tunRecoveryGeneration;
 		UpdateTunWatch(false);
@@ -3601,6 +3965,13 @@ BOOL CPage1::StopProxy()
 			m_runtimeChainUnavailable = false;
 			ZeroMemory(&m_runtimeTimezone, sizeof(m_runtimeTimezone));
 		}
+		if (keepFixed) DisconnectUnifiedProcesses();
+		else
+		{
+			decltype(m_fixedRoutes) removed;
+			CSingleLock lock(&m_runtimeLock, TRUE);
+			removed.swap(m_fixedRoutes);
+		}
 		m_runtimeDirty = FALSE;
 		pParent->SetRunningProfile(NULL, FALSE);
 		pParent->GetPage3()->OnTimezoneRouteChanged();
@@ -3613,7 +3984,8 @@ BOOL CPage1::StopProxy()
 
 BOOL CPage1::IsProxyRunning() const
 {
-	return m_proxyController.IsRunning();
+	CSingleLock lock(&m_runtimeLock, TRUE);
+	return m_runtimeSettingsValid && m_proxyController.IsRunning();
 }
 
 CString CPage1::QuicUdpWarning()
@@ -3643,7 +4015,7 @@ CString CPage1::QuicUdpWarning()
 
 void CPage1::OnDestroy()
 {
-	if (g_MainTab && !theApp.HasPendingConfigImport() && !theApp.IsFixedProxyHost())
+	if (g_MainTab && !theApp.HasPendingConfigImport())
 	{
 		g_ini.SetInt(L"options", L"LastProxyRunning", IsProxyRunning() ? 1 : 0);
 		CfgProxyItem selected;
@@ -3678,8 +4050,7 @@ void CPage1::OnDestroy()
 	}
 	CModernDialog::OnDestroy();
 
-	// TODO: 在此处添加消息处理程序代码
-	OnBnClickedCancel();
+	StopProxy(true);
 }
 
 
@@ -4454,7 +4825,7 @@ void CPage1::SaveEditedProfile(bool apply)
 		return;
 	}
 
-	if (m_proxyController.IsRunning())
+	if (IsProxyRunning())
 	{
 		if (ApplyRuntimeSettings())
 			MessageBox(Localization::Get(_T("apply.saved_success")),
@@ -4649,7 +5020,7 @@ void CPage1::UILoadCfg( CfgProxyItem *item )
 	m_draftProfileName = m_loadedProfileName;
 	m_loadingProfile = FALSE;
 	SetProfileDirty(FALSE);
-	if (m_proxyController.IsRunning())
+	if (IsProxyRunning())
 		SetRuntimeDirty(TRUE);
 	LayoutSettingsPage();
 }
@@ -5021,7 +5392,7 @@ void CPage1::UpdateProxyTestStatus()
 void CPage1::UpdateProxyStateUi()
 {
 	if (g_MainTab) g_MainTab->RefreshSidebarStatus();
-	BOOL running = m_proxyController.IsRunning();
+	BOOL running = IsProxyRunning();
 	if (running)
 		EndFirstRunGuide();
 	m_OK.SetWindowText(Localization::Get(_T("action.start_proxy")));
@@ -5943,7 +6314,7 @@ void CPage1::HandleSubscriptionRefreshComplete(const Vmess::SubscriptionRefreshR
 
 		RefreshRunningChain(profileName);
 		if (m_chainMode && !m_bIsTesting) RefreshChainView(m_chainView.Selected());
-		if (!theApp.IsFixedProxyHost() && m_proxyController.IsRunning() && m_runningSubscription &&
+		if (IsProxyRunning() && m_runningSubscription &&
 			!profileName.IsEmpty() && m_lastRunningProfileName.CompareNoCase(profileName) == 0 &&
 			!updated.selectedNode.empty())
 		{
@@ -6020,7 +6391,7 @@ void CPage1::HandleSubscriptionRefreshComplete(const Vmess::SubscriptionRefreshR
 
 void CPage1::RefreshRunningChain(const CString& source)
 {
-	if (source.IsEmpty() || !m_proxyController.IsRunning() || !m_lastRunningIsChain ||
+	if (source.IsEmpty() || !IsProxyRunning() || !m_lastRunningIsChain ||
 		std::none_of(m_runningChainProfile.chainHops.begin(), m_runningChainProfile.chainHops.end(),
 			[&](const CString& hop) { return hop.CompareNoCase(source) == 0; }))
 		return;
@@ -6108,7 +6479,7 @@ void CPage1::OnSubNodeChanged()
 
 	const CString currentName = GetCurrentProfileName();
 	const bool isRunningThisSub =
-		m_proxyController.IsRunning() &&
+		IsProxyRunning() &&
 		m_runningSubscription &&
 		!m_bIsTesting &&
 		!m_profileDirty &&
@@ -6154,7 +6525,7 @@ BOOL CPage1::GetSubscriptionNodesForProfile(
 	if (!m_profileStore.Load(item) || !item.bSubscription)
 		return FALSE;
 
-	const bool runningHere = m_runningSubscription && m_tunCoreTargetValid && m_proxyController.IsRunning() &&
+	const bool runningHere = m_runningSubscription && m_tunCoreTargetValid && IsProxyRunning() &&
 		m_lastRunningProfileName.CompareNoCase(profileName) == 0;
 	outSelectedNode = VmessUi::FromUtf8(runningHere ? m_tunCoreTarget.subscriptionNodeName : item.subscription.selectedNode);
 	const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
@@ -6168,7 +6539,6 @@ BOOL CPage1::GetSubscriptionNodesForProfile(
 
 BOOL CPage1::SwitchSubscriptionNode(LPCTSTR profileName, LPCTSTR nodeName, BOOL startIfStopped)
 {
-	if (theApp.IsFixedProxyHost()) return FALSE;
 	if (m_tunDecision) return FALSE;
 	if (!profileName || !profileName[0] || !nodeName || !nodeName[0] || m_bIsTesting)
 		return FALSE;
@@ -6213,7 +6583,7 @@ BOOL CPage1::SwitchSubscriptionNode(LPCTSTR profileName, LPCTSTR nodeName, BOOL 
 	}
 	RefreshProfileEntries();
 
-	const BOOL running = m_proxyController.IsRunning();
+	const BOOL running = IsProxyRunning();
 	if (running && g_MainTab && g_MainTab->GetRunningProfileName().CompareNoCase(profileName) == 0)
 	{
 		const CString cfgDir = ConfigStorage::Directory(ConfigStorage::Path());
@@ -6377,7 +6747,7 @@ void CPage1::OnVmessStopCore()
 		return;
 	m_vmessCore->Stop();
 	m_vmessControls.SetCoreStatus(m_vmessCore->GetSnapshot());
-	if ((m_runningVmess || m_runningSubscription || m_runningManagedChain) && m_proxyController.IsRunning())
+	if ((m_runningVmess || m_runningSubscription || m_runningManagedChain) && IsProxyRunning())
 		StopProxy();
 	LayoutSettingsPage();
 }
@@ -6605,7 +6975,13 @@ bool CPage1::RestartTunTransport(const CString& profile, const TunConflict::Acti
 {
 	// Stop the event thread first. Its shutdown closes PRC connections and
 	// clears DoH and SSH state before a fresh listener accepts connections.
-	if (!m_proxyController.Stop())
+	bool keepFixed;
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		keepFixed = !m_fixedRoutes.empty();
+	}
+	if (keepFixed) DisconnectUnifiedProcesses();
+	else if (!m_proxyController.Stop())
 	{
 		{
 			CSingleLock lock(&m_runtimeLock, TRUE);
@@ -6819,10 +7195,34 @@ void CPage1::ClearProxyRuntimeFailure()
 	m_lastProxyFailureSevere.store(false, std::memory_order_relaxed);
 }
 
-CProxyBadgeOverlay::BadgeState CPage1::GetProxyBadgeState()
+CProxyBadgeOverlay::BadgeState CPage1::GetProxyBadgeState(DWORD pid)
 {
 	CProxyBadgeOverlay::BadgeState state;
-	state.canPin = m_lastRunningIsChain && m_proxyController.IsRunning();
+	if (pid)
+	{
+		CSingleLock lock(&m_runtimeLock, TRUE);
+		const auto candidate = m_fixedRoutes.lower_bound({pid, 0});
+		if (candidate != m_fixedRoutes.end() && candidate->first.first == pid)
+		{
+			HANDLE process = OpenProcess(0x1000, FALSE, pid);
+			if (!process) process = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+			const auto created = process ? ProcessActions::CreationTime(process) : 0;
+			if (process) CloseHandle(process);
+			const auto actual = m_fixedRoutes.find({pid, created});
+			if (actual != m_fixedRoutes.end())
+			{
+				const auto& route = *actual->second;
+				state.active = true;
+				state.fixedProxy = true;
+				state.tone = route.stopped || !m_proxyController.IsRunning() ? CProxyBadgeOverlay::TONE_STOPPED :
+					(route.core && !route.core->manager->IsReady() ? CProxyBadgeOverlay::TONE_ERROR : CProxyBadgeOverlay::TONE_ACTIVE);
+				state.text = route.stopped ? Localization::Format(L"badge.stopped", (LPCTSTR)route.label) : route.label;
+				state.detailText = Localization::Get(L"app_proxy.fixed") + L" · " + route.detail;
+				return state;
+			}
+		}
+	}
+	state.canPin = m_lastRunningIsChain && IsProxyRunning();
 	auto appendDetailLines = [&](CString& detail, const CString& speedSuffix) {
 		if (m_lastRunningIsChain && !m_runningChainNodes.empty())
 		{
@@ -6852,7 +7252,7 @@ CProxyBadgeOverlay::BadgeState CPage1::GetProxyBadgeState()
 			detail += L"\n" + Localization::Format(L"badge.detail_speed", static_cast<LPCTSTR>(speedSuffix));
 	};
 
-	if (!m_proxyController.IsRunning())
+	if (!IsProxyRunning())
 	{
 		// Keep showing a muted "Stopped" badge on windows that were launched via ProxyLane.
 		state.active = true;

@@ -208,6 +208,7 @@ public:
 		*count = proxy->GetProxyType() == PROXYTYPE_NOPROXY ? 0 : GetProxyChain(client, chain, capacity);
 		return TRUE;
 	}
+	virtual BOOL GetProcessProfile(DWORD, ULONGLONG, LPProxySettingsInfo, LPProxyTimezonePayload, DWORD*) { return FALSE; }
 };
 
 
@@ -267,6 +268,7 @@ public:
 	{
 		OnConnectionFailure(client, processName, STAGE_CONNECT, error);
 	}
+	virtual BOOL BindElevatedFixedRoute(const HookNewProcessInfo&) { return FALSE; }
 };
 
 
@@ -289,6 +291,7 @@ public:
     // Snapshot only this manager's existing tasks; commit is consumed by its network-thread timer.
     virtual DWORD PrepareReconnect(BOOL decrypt) { return 0; }
     virtual void CompleteReconnect(BOOL disconnect) {}
+    virtual void DisconnectProcess(DWORD pid, ULONGLONG created) {}
 };
 
 

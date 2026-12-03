@@ -66,7 +66,8 @@ bool MeasureProxyDelay(
     const std::string& testUrl,
     DWORD delayTimeoutMs,
     int& outDelayMs,
-    std::string& outError);
+    std::string& outError,
+    HANDLE cancelEvent = NULL);
 
 // Measures latency (ms) of a proxy-provider node via its provider health-check API.
 // Returns true with outDelayMs = 0 when the node times out.
@@ -78,7 +79,8 @@ bool MeasureProviderProxyDelay(
     const std::string& testUrl,
     DWORD delayTimeoutMs,
     int& outDelayMs,
-    std::string& outError);
+    std::string& outError,
+    HANDLE cancelEvent = NULL);
 
 } // namespace MihomoApi
 } // namespace Vmess

@@ -61,6 +61,8 @@ if ($Architecture -eq 'ARM64') {
     $archivePlatform = 'Windows'
 }
 
+$packageFiles += @{ Source = (Join-Path $repositoryRoot 'demo.gif'); Entry = 'demo.gif'; Versioned = $false }
+
 # Include mihomo core sidecar files when prepared under bin\core (or ARM64 binary directory\core).
 $mihomoCoreDir = Join-Path $binaryDirectory 'core'
 $mihomoExe = Join-Path $mihomoCoreDir 'mihomo.exe'

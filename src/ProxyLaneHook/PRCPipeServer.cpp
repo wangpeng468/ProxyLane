@@ -441,7 +441,7 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 				if (! WritePipe(hPipe, &info, sizeof(info)))
 					goto SEC_ERROR;
                 if(extended) {
-                    ProxySettingsInfo settings={};m_pPRC->GetProxySettingsInfo(&settings);
+                    ProxySettingsInfo settings={};m_pPRC->GetProxySettingsInfo(&settings, pipeClientPid);
                     DWORD policy=BrowserQuicPolicy::Preference()&&settings.bHookUDP&&!settings.bBlockUDP
                         ? PRC_STARTUP_BROWSER_QUIC : 0;
                     if (auto* provider = m_pPRC->m_pGlobalProxy->GetSettingsInstance())
@@ -563,8 +563,14 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 		case PRCPD_GET_SETTINGS_INFO:
 			{
 				ProxySettingsInfo psi;
-
-				bRet = m_pPRC->GetProxySettingsInfo(&psi);
+				DWORD requester = pipeClientPid;
+				if (hdr.flag == 1)
+				{
+					if (!hdr.dataSize || (pipeClientPid && hdr.dataSize != pipeClientPid))
+						goto SEC_ERROR;
+					requester = hdr.dataSize;
+				}
+				bRet = m_pPRC->GetProxySettingsInfo(&psi, requester);
 
 				//先写协议头
 				hdr.action = PRCPD_REPLY;
@@ -608,7 +614,7 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 			{
 				ProxyTimezonePayload payload = {};
 				const BOOL ok = hdr.dataSize == 0 &&
-					m_pPRC->GetProxyTimezoneInfo(&payload) &&
+					m_pPRC->GetProxyTimezoneInfo(&payload, pipeClientPid) &&
 					payload.version == PROXY_TIMEZONE_PAYLOAD_VERSION &&
 					payload.size == sizeof(payload);
 				hdr.action = PRCPD_REPLY;
@@ -639,7 +645,8 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 				if(! ReadPipe(hPipe, &notice, hdr.dataSize))
 					goto SEC_ERROR;
 
-                const bool recordOnly = hdr.flag == 1;
+                const bool fixedLaunch = hdr.flag == 3;
+                const bool recordOnly = hdr.flag == 1 || fixedLaunch;
                 const bool queryOnly = hdr.flag == 2;
                 HookNewProcessInfo& hnpi = notice.child;
                 hnpi.szAppPath[_countof(hnpi.szAppPath)-1] = L'\0';
@@ -676,6 +683,8 @@ DWORD WINAPI CPRCPipeServer::_InstanceThread(HANDLE hPipe, HANDLE hThread)
 						CloseHandle(child);
 					}
 				}
+				if (fixedLaunch)
+					hdr.flag = verifiedChild && m_pPRC->m_pGlobalProxy->GetLogInstance()->BindElevatedFixedRoute(hnpi);
 				if (hdr.flag && verifiedChild && hnpi.dwThreadId)
 					m_pPRC->SetLanguageLaunch(hnpi.dwProcessId, hnpi.processCreateTime);
 

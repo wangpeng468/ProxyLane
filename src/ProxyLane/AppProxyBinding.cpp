@@ -43,10 +43,10 @@ namespace
 		return section;
 	}
 
-	bool WriteTarget(CIniFile::Section& values, const LaunchProxyTarget& target)
+	bool WriteTarget(CIniFile::Section& values, const LaunchProxyTarget& target, const CString& prefix = CString())
 	{
 		if (!target.IsValid()) return false;
-		values[L"ProfileId"] = target.profileId;
+		values[prefix + L"ProfileId"] = target.profileId;
 		if (target.node.IsEmpty()) return true;
 		const std::string node = VmessUi::ToUtf8(target.node);
 		if (node.empty()) return false;
@@ -55,19 +55,19 @@ namespace
 		std::vector<char> bytes(size);
 		if (!codec.Encode(reinterpret_cast<const BYTE*>(node.data()), static_cast<int>(node.size()),
 			bytes.data(), &size, BASE64_FLAG_NOCRLF)) return false;
-		values[L"SubscriptionId"] = target.subscriptionId;
-		values[L"NodeUtf8Base64"] = CString(CStringA(bytes.data(), size));
+		values[prefix + L"SubscriptionId"] = target.subscriptionId;
+		values[prefix + L"NodeUtf8Base64"] = CString(CStringA(bytes.data(), size));
 		return true;
 	}
 
-	AppProxyBinding::Lookup ReadTarget(CIniFile::Section& values, LaunchProxyTarget& target)
+	AppProxyBinding::Lookup ReadTarget(CIniFile::Section& values, LaunchProxyTarget& target, const CString& prefix = CString())
 	{
 		using AppProxyBinding::Lookup;
 		target = {};
 		if (values.empty()) return Lookup::Missing;
-		target.profileId = values[L"ProfileId"];
-		target.subscriptionId = values[L"SubscriptionId"];
-		const CString encoded = values[L"NodeUtf8Base64"];
+		target.profileId = values[prefix + L"ProfileId"];
+		target.subscriptionId = values[prefix + L"SubscriptionId"];
+		const CString encoded = values[prefix + L"NodeUtf8Base64"];
 		if (!encoded.IsEmpty())
 		{
 			std::string node(encoded.GetLength(), '\0');
@@ -99,9 +99,11 @@ namespace
 	}
 }
 
-AppProxyBinding::Lookup AppProxyBinding::Read(const InstalledApplications::Application& app, LaunchProxyTarget& target)
+AppProxyBinding::Lookup AppProxyBinding::Read(const InstalledApplications::Application& app, LaunchProxyTarget& target,
+	std::vector<LaunchProxyTarget>* owners)
 {
 	target = {};
+	if (owners) owners->clear();
 	const CString identity = AppIdentity(app);
 	if (identity.IsEmpty()) return Lookup::Missing;
 	CIniFile ini;
@@ -110,10 +112,23 @@ AppProxyBinding::Lookup AppProxyBinding::Read(const InstalledApplications::Appli
 	if (!ini.ReadSection(AppSection(identity), values)) return Lookup::Invalid;
 	if (values.empty()) return Lookup::Missing;
 	if (values[L"Application"] != identity) return Lookup::Invalid;
+	if (owners)
+	{
+		const int count = min(32, _ttoi(values[L"RuntimeOwnerCount"]));
+		for (int index = 0; index < count; ++index)
+		{
+			CString prefix;
+			prefix.Format(L"Owner%d", index);
+			LaunchProxyTarget owner;
+			if (ReadTarget(values, owner, prefix) == Lookup::Found) owners->push_back(owner);
+			else if (values[prefix + L"Unified"] == L"1") owners->push_back({});
+		}
+	}
 	return ReadTarget(values, target);
 }
 
-bool AppProxyBinding::Save(const InstalledApplications::Application& app, const LaunchProxyTarget* target)
+bool AppProxyBinding::Save(const InstalledApplications::Application& app, const LaunchProxyTarget* target,
+	const std::vector<LaunchProxyTarget>& owners)
 {
 	const CString identity = AppIdentity(app);
 	if (identity.IsEmpty()) return false;
@@ -123,6 +138,20 @@ bool AppProxyBinding::Save(const InstalledApplications::Application& app, const 
 	{
 		if (!WriteTarget(values, *target)) return false;
 		values[L"Application"] = identity;
+		if (owners.size() > 32) return false;
+		if (!owners.empty())
+		{
+			CString count;
+			count.Format(L"%d", static_cast<int>(owners.size()));
+			values[L"RuntimeOwnerCount"] = count;
+			for (size_t index = 0; index < owners.size(); ++index)
+			{
+				CString prefix;
+				prefix.Format(L"Owner%d", static_cast<int>(index));
+				if (owners[index].profileId.IsEmpty()) values[prefix + L"Unified"] = L"1";
+				else if (!WriteTarget(values, owners[index], prefix)) return false;
+			}
+		}
 	}
 	return ConfigStorage::Update(ConfigStorage::Path(), [&](const CString& stage) {
 		CIniFile ini;

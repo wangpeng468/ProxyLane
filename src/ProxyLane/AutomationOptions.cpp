@@ -119,7 +119,9 @@ bool LaunchProxyTarget::IsValid() const
 
 CString AutomationCommandKey(const AutomationOptions& options)
 {
-	if (options.proxyMode == LaunchProxyMode::Unified) return L"ProxyLane\nUnified";
+	if (options.proxyMode == LaunchProxyMode::Unified ||
+		(options.proxyMode == LaunchProxyMode::Fixed && options.fixedOperation == FixedProxyOperation::None))
+		return L"ProxyLane\nUnified";
 	if (options.proxyMode == LaunchProxyMode::Fixed)
 		return L"ProxyLane\nFixed:" + options.proxyTarget.profileId + L":" +
 			options.proxyTarget.subscriptionId + L":" + options.proxyTarget.node;
@@ -331,6 +333,7 @@ BOOL ParseAutomationOptions(
 
 	const bool fixed = options.proxyMode == LaunchProxyMode::Fixed;
 	if (!seenRun || seenProfile != (options.proxyMode == LaunchProxyMode::Named) ||
+		(options.fixedOperation != FixedProxyOperation::None && (!fixed || options.shortcut || options.elevated || options.waitExit)) ||
 		(fixed ? !options.proxyTarget.IsValid() :
 			!options.proxyTarget.subscriptionId.IsEmpty() || !options.proxyTarget.node.IsEmpty()) ||
 		(!options.recentProfileId.IsEmpty() &&

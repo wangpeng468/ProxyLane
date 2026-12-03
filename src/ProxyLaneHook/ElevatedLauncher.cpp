@@ -378,7 +378,16 @@ void CALLBACK ElevatedLaunch(HWND, HINSTANCE, LPSTR commandLine, int)
             child.processCreateTime = (ULONGLONG(c.dwHighDateTime) << 32) | c.dwLowDateTime;
         wcsncpy_s(child.szAppPath, &targetPath[0], _TRUNCATE);
         CPRCPipeClient pipe;
-        if (pipe.Connect(CA2W(&pipeName[0]))) pipe.PRCShouldInjectNewProcess(&child, true);
+        const bool fixed = (request.flags & PROXYLANE_ELEVATED_FIXED_ROUTE) != 0;
+        const BOOL registered = pipe.Connect(CA2W(&pipeName[0])) &&
+            pipe.PRCShouldInjectNewProcess(&child, true, false, nullptr, fixed);
+        if (fixed && !registered)
+        {
+            TerminateProcess(processInfo.hProcess, PROXYLANE_ELEVATED_INJECTION_FAILED);
+            CloseHandle(processInfo.hThread);
+            CloseHandle(processInfo.hProcess);
+            ExitProcess(PROXYLANE_ELEVATED_INJECTION_FAILED);
+        }
     }
 
 	if (!ProxyLaneInjectSuspendedProcess(

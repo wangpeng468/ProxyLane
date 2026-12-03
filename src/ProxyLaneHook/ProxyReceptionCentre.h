@@ -54,8 +54,8 @@ public:
 	BOOL RegisterUDPClient(LPPRCClient lpClientInfo);
 	BOOL GetUDPClientPortState(UDPLocalProxyAddrInfo *pLPAI);
 	BOOL UnregisterClient(LPPRCClient lpClientInfo);
-	BOOL GetProxySettingsInfo(LPProxySettingsInfo lpPSI);
-	BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload);
+	BOOL GetProxySettingsInfo(LPProxySettingsInfo lpPSI, DWORD pid = 0);
+	BOOL GetProxyTimezoneInfo(LPProxyTimezonePayload payload, DWORD pid = 0);
 	BOOL GetProxyInfo(LPPRCClient lpClientInfo, LPProxyInfo lpPI);
 
 	BOOL GetClientInfo(SOCKET accepted, LPPRCClient lpClientInfo, BOOL bpop=FALSE);

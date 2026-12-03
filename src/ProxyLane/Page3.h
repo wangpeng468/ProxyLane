@@ -21,6 +21,9 @@
 #include <vector>
 #include <thread>
 struct AutomationOptions;
+struct FixedRuntimeRoute;
+struct LaunchProxyTarget;
+namespace ProcessActions { struct TerminationTarget; }
 
 #define WM_WINDOW_FINDER_BEGIN    (WM_APP + 201)
 #define WM_WINDOW_FINDER_UPDATE   (WM_APP + 202)
@@ -117,7 +120,9 @@ enum AppLaunchResult
 	APP_LAUNCH_CANCELLED,
 	APP_LAUNCH_SHORTCUT_INVALID,
 	APP_LAUNCH_FORWARDED,
-	APP_LAUNCH_POLICY_BLOCKED
+	APP_LAUNCH_POLICY_BLOCKED,
+	APP_LAUNCH_ROUTE_INVALID,
+	APP_LAUNCH_PROXY_START_FAILED
 };
 
 enum AppLaunchElevationMode
@@ -367,7 +372,10 @@ private:
 	BOOL m_showingBrowserWarning = FALSE;
 	BOOL IsBrowserCandidateHooked(const BrowserLaunchWatch::Identity& identity) const;
 	BrowserLaunchWatch::Observation CaptureBrowserCandidates(LPCTSTR path, BOOL shellLaunch);
-	BOOL ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path, const CString& arguments = CString());
+	BOOL ConfirmAppLaunchWithExistingInstances(LPCTSTR targetPath, BOOL packaged,
+		const CString& arguments = CString(), const LaunchProxyTarget* target = nullptr);
+	BOOL ConfirmBrowserLaunchWithExistingInstances(LPCTSTR path, const CString& arguments,
+		const LaunchProxyTarget* target = nullptr);
 	std::vector<BrowserLaunchWatch::Identity> m_pendingBrowserSelection;
 	void WatchBrowserLaunch(BrowserLaunchWatch::Observation observation, DWORD pid, ULONGLONG time, DWORD started);
 	void CheckBrowserLaunches();
@@ -435,7 +443,9 @@ public:
 	void ClearBrowserNotifications();
 
 	void OnDropAppFile(TCHAR *pFileName);
-	AppLaunchResult LaunchAutomationApplication(const AutomationOptions& options, AutomationProcessIdentity* process = NULL);
+	AppLaunchResult LaunchAutomationApplication(const AutomationOptions& options, AutomationProcessIdentity* process = NULL,
+		std::shared_ptr<FixedRuntimeRoute> route = {});
+	int FixedProxyCommand(const AutomationOptions& options, AutomationProcessIdentity& process);
 	AppLaunchResult LaunchAndProxyApp(
 		LPCTSTR fileName,
 		const std::vector<CString>& extraArguments,
@@ -443,27 +453,37 @@ public:
 		AppLaunchElevationMode elevationMode = APP_LAUNCH_ELEVATION_AUTO,
 		const CString& initialArguments = CString(),
 		const CString& initialWorkingDirectory = CString(), AutomationProcessIdentity* process = NULL,
-		BOOL literalArguments = FALSE, int showWindow = -1, BOOL shellLaunch = FALSE);
-	AppLaunchResult LaunchPackagedAppById(LPCTSTR aumid, const CString& arguments, AppLauncherResult* outcome = NULL, AutomationProcessIdentity* process = NULL);
+		BOOL literalArguments = FALSE, int showWindow = -1, BOOL shellLaunch = FALSE,
+		const std::shared_ptr<FixedRuntimeRoute>& route = {});
+	AppLaunchResult LaunchPackagedAppById(LPCTSTR aumid, const CString& arguments, AppLauncherResult* outcome = NULL, AutomationProcessIdentity* process = NULL,
+		const std::shared_ptr<FixedRuntimeRoute>& route = {});
 	BOOL GetAppLauncherHostInfo(AppLauncherHostInfo* info) override;
 	BOOL LaunchAppFromShell(const AppLauncherRequest& request, AppLauncherResult& result) override;
 	AppLaunchResult LaunchInteractiveApplication(const InstalledApplications::Application& app,
 		AppLaunchElevationMode elevationMode = APP_LAUNCH_ELEVATION_AUTO,
-		const RecentApplications::Entry* saved = NULL);
-	AppLaunchResult LaunchRecentApplication(const RecentApplications::Entry& entry);
+		const RecentApplications::Entry* saved = NULL,
+		const std::shared_ptr<FixedRuntimeRoute>& route = {});
+	AppLaunchResult LaunchRecentApplication(const RecentApplications::Entry& entry,
+		const std::shared_ptr<FixedRuntimeRoute>& route = {});
+	BOOL FindRunningApp(const AutomationOptions& options, std::vector<ProcessActions::TerminationTarget>& targets);
 	void PickApplicationToLaunch(bool returnToHooked);
 	void ShowApplicationLaunchResult(const CString& name, AppLaunchResult result);
 	CString InjectionFailureMessage() const;
 private:
 	DWORD m_launchInjectionError = ERROR_SUCCESS;
+	std::mutex m_elevatedRouteLock;
+	CString m_elevatedRoutePath;
+	std::shared_ptr<FixedRuntimeRoute> m_elevatedRoute;
 public:
 	AppLaunchResult LaunchPackagedAppAndProxy(
 		LPCTSTR fileName,
 		const CString& manifestDir,
 		const std::vector<CString>& extraArguments,
-		const CString& initialArguments = CString(), AutomationProcessIdentity* process = NULL);
+		const CString& initialArguments = CString(), AutomationProcessIdentity* process = NULL,
+		const std::shared_ptr<FixedRuntimeRoute>& route = {});
 	AppLaunchResult InjectNewProcess(LPHookNewProcessInfo lphnpi);
 	BOOL ShouldProxyChildProcess(LPHookNewProcessInfo lphnpi);
+	BOOL BindElevatedFixedRoute(const HookNewProcessInfo& child) override;
 	void RefreshQuickProfileCombo();
 
 	//////////////////////////////////////////////////////////////////////////

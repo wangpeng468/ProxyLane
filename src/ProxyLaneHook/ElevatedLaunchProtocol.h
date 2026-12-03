@@ -13,6 +13,7 @@
 
 #define PROXYLANE_ELEVATED_REQUEST_MAGIC   0x4C454C50UL // "PLEL"
 #define PROXYLANE_ELEVATED_REQUEST_VERSION 2
+#define PROXYLANE_ELEVATED_FIXED_ROUTE     1
 
 #define PROXYLANE_ELEVATED_TARGET_CCH      (MAX_PATH + 1024)
 #define PROXYLANE_ELEVATED_COMMAND_CCH     4096
@@ -56,6 +57,7 @@ struct ProxyLaneElevatedLaunchRequestView
 	DWORD workingDirectoryBytes;
 	const BYTE* pipeName;
 	DWORD pipeNameBytes;
+	DWORD flags;
 };
 
 // A valid UTF-8 string uses at most three bytes per UTF-16 code unit. A
@@ -218,7 +220,7 @@ inline BOOL ProxyLaneParseElevatedRequest(
 		header.version != PROXYLANE_ELEVATED_REQUEST_VERSION ||
 		header.headerSize != sizeof(header) ||
 		header.totalSize != dataSize ||
-		header.flags != 0 ||
+		(header.flags & ~PROXYLANE_ELEVATED_FIXED_ROUTE) != 0 ||
 		!header.targetPathBytes || !header.commandLineBytes || !header.pipeNameBytes)
 	{
 		return FALSE;
@@ -239,5 +241,6 @@ inline BOOL ProxyLaneParseElevatedRequest(
 	PROXYLANE_ASSIGN_WIRE_FIELD(pipeName, pipeNameBytes, header.pipeNameBytes);
 
 #undef PROXYLANE_ASSIGN_WIRE_FIELD
+	request->flags = header.flags;
 	return offset == dataSize;
 }

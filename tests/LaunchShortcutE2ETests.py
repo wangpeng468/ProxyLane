@@ -18,6 +18,19 @@ import re
 
 from BrowserReuseE2ETests import drop
 
+
+def stage_python(directory):
+    source = Path(sys._base_executable).parent
+    for name in ("python.exe", "pythonw.exe"):
+        shutil.copy2(source / name, directory)
+    for library in source.glob("*.dll"):
+        shutil.copy2(library, directory)
+    version = f"python{sys.version_info.major}{sys.version_info.minor}"
+    paths = (source / f"{version}.zip", source / "Lib", source / "DLLs")
+    (directory / f"{version}._pth").write_text("\n".join(map(str, paths)) + "\n", encoding="utf-8")
+    return directory / "python.exe"
+
+
 PROBE = '''import ctypes,json,os,sys
 with open(sys.argv[1], "w", encoding="utf-8") as f:
  json.dump({"pid":os.getpid(), "cwd":os.getcwd(), "args":sys.argv[2:],
@@ -44,6 +57,7 @@ def main():
     binary_dir = Path(args.bin).resolve()
     with tempfile.TemporaryDirectory(prefix="ProxyLaneShortcut-", ignore_cleanup_errors=True) as temporary:
         root = Path(temporary)
+        target_python = stage_python(root)
         for name in ("ProxyLane.exe", "ProxyLane64.exe", "ProxyLaneHook32.dll", "ProxyLaneHook64.dll"):
             shutil.copy2(binary_dir / name, root / name)
         (root / "portable.flag").touch()
@@ -66,7 +80,10 @@ dnsOpt=1
         probe = root / "probe.py"
         probe.write_text(PROBE, encoding="utf-8")
         window_probe = root / "window_probe.py"
-        window_probe.write_text(PROBE + '''import tkinter
+        tk_runtime = Path(sys._base_executable).parent / "tcl"
+        window_probe.write_text(PROBE + f'''os.environ["TCL_LIBRARY"] = {str(tk_runtime / "tcl8.6")!r}
+os.environ["TK_LIBRARY"] = {str(tk_runtime / "tk8.6")!r}
+import tkinter
 window = tkinter.Tk()
 window.title("ProxyLane shortcut test application")
 window.geometry("550x250+80+70")
@@ -119,7 +136,7 @@ window.mainloop()
                     ' %PROXYLANE_TEST_UNDEFINED_7B6A%')
 
         def command(exe, output, legacy=False, script=probe):
-            prefix = subprocess.list2cmdline([str(exe), "--auto", "--profile", "ShortcutTest", "--run", sys.executable,
+            prefix = subprocess.list2cmdline([str(exe), "--auto", "--profile", "ShortcutTest", "--run", str(target_python),
                                              "--shortcut", "--app-name", "Shortcut test application 中文",
                                              "--working-directory", str(working)])
             raw = application_arguments(output, script)
@@ -203,7 +220,7 @@ window.mainloop()
             shell = win32com.client.Dispatch("WScript.Shell")
             ordinary_path = root / "Original application.lnk"
             ordinary = shell.CreateShortcut(str(ordinary_path))
-            ordinary.TargetPath = sys.executable
+            ordinary.TargetPath = str(target_python)
             ordinary.WorkingDirectory = str(working)
             ordinary_output = root / "ordinary.json"
             ordinary.Arguments = application_arguments(ordinary_output)
@@ -222,6 +239,11 @@ window.mainloop()
             os.startfile(str(ordinary_path))
             shell_result = wait_result(ordinary_output)
             assert shell_result["args"] == expected, shell_result
+            if psutil.pid_exists(shell_result["pid"]):
+                try:
+                    psutil.Process(shell_result["pid"]).wait(5)
+                except psutil.NoSuchProcess:
+                    pass
             print("PASS: PL matches Shell variable expansion; raw -- arguments also append to an ordinary .lnk", flush=True)
 
             # Shell invocation of the same format produced by the export code.
@@ -229,7 +251,7 @@ window.mainloop()
             shortcut = shell.CreateShortcut(str(root / "Example (ShortcutTest).lnk"))
             shortcut.TargetPath = str(executable)
             shortcut.Arguments = command(executable, output)[len(subprocess.list2cmdline([str(executable)])) + 1:]
-            shortcut.IconLocation = sys.executable + ",0"
+            shortcut.IconLocation = str(target_python) + ",0"
             shortcut.Save()
             os.startfile(str(root / "Example (ShortcutTest).lnk"))
             verify(output)

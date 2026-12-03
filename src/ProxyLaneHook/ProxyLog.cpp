@@ -54,6 +54,13 @@ void CProxyLog::LogNewProxyTask(const LPPRCClient lpC)
 	}
 }
 
+BOOL CProxyLog::BindElevatedFixedRoute(const HookNewProcessInfo& child)
+{
+	for (auto provider = m_pNext; provider; provider = provider->m_pNext)
+		if (provider->BindElevatedFixedRoute(child)) return TRUE;
+	return FALSE;
+}
+
 BOOL CProxyLog::ShouldInjectNewProcess(LPHookNewProcessInfo lphnpi)
 {
 	BOOL shouldProxy = TRUE;

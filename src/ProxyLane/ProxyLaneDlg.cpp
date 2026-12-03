@@ -9,6 +9,7 @@
 #include "PackagedAppSupport.h"
 #include "ExitCleanupDialog.h"
 #include "ProcessActions.h"
+#include "AppProxyBinding.h"
 #include "ApplicationCatalogCache.h"
 #include "IniFile.h"
 #include "vmess/VmessUiHelpers.h"
@@ -756,14 +757,17 @@ BOOL CProxyLaneDlg::OnInitDialog()
 			CPage3* page3 = m_MainTab.GetPage3();
 			return page3 && page3->IsProcessHooked(pid) != FALSE;
 		},
-		[this]() -> CProxyBadgeOverlay::BadgeState {
+		[this](DWORD pid) -> CProxyBadgeOverlay::BadgeState {
 			CPage1* page1 = m_MainTab.GetPage1();
-			return page1 ? page1->GetProxyBadgeState() : CProxyBadgeOverlay::BadgeState();
+			return page1 ? page1->GetProxyBadgeState(pid) : CProxyBadgeOverlay::BadgeState();
 		},
 		badgeEnabled,
 		[this]() {
 			if (IsWindowEnabled())
 				ShowAndActivate();
+		},
+		[this](HWND badge, HWND target, POINT position) {
+			if (IsWindowEnabled()) ShowProxyMenu(badge, target, &position);
 		});
 
 	m_MainTab.GetPage3()->EnableAutomaticLatencyProbes();
@@ -868,20 +872,21 @@ LRESULT CProxyLaneDlg::OnAutomationStart(WPARAM wParam, LPARAM lParam)
 		return 0;
 	}
 
-	if (options.proxyMode == LaunchProxyMode::Unified && !theApp.ActivateUnifiedCommandServer(GetSafeHwnd()))
+	if (options.proxyMode != LaunchProxyMode::Named && !theApp.ActivateUnifiedCommandServer(GetSafeHwnd()))
 	{
 		FailAutomation(AUTOMATION_EXIT_COMMAND_FORWARD_FAILED);
 		return 0;
 	}
 
-	const int proxyResult = page1->StartAutomationProxy(options);
+	const int proxyResult = options.proxyMode == LaunchProxyMode::Fixed ?
+		AUTOMATION_EXIT_SUCCESS : page1->StartAutomationProxy(options);
 	if (proxyResult != AUTOMATION_EXIT_SUCCESS)
 	{
 		FailAutomation(proxyResult);
 		return 0;
 	}
 	if (!RefreshProfileCommandServer() && theApp.RequiresProfileCommandOwnership() &&
-		options.proxyMode != LaunchProxyMode::Unified)
+		options.proxyMode == LaunchProxyMode::Named)
 	{
 		FailAutomation(AUTOMATION_EXIT_COMMAND_FORWARD_FAILED);
 		return 0;
@@ -912,7 +917,7 @@ int CProxyLaneDlg::LaunchAutomationTarget(const AutomationOptions& options, Auto
 	CPage3* page3 = m_MainTab.GetPage3();
 	if (!page3) return AUTOMATION_EXIT_CREATE_PROCESS_FAILED;
 	CPage1* page1 = m_MainTab.GetPage1();
-	if (options.proxyMode != LaunchProxyMode::Named && (!page1 ||
+	if (options.proxyMode == LaunchProxyMode::Unified && (!page1 ||
 		page1->IsVmessCoreBlockingLaunch() || page1->GetRunningChainHealth() != CPage1::ChainHealth::Ready))
 		return AUTOMATION_EXIT_PROXY_START_FAILED;
 
@@ -922,6 +927,8 @@ int CProxyLaneDlg::LaunchAutomationTarget(const AutomationOptions& options, Auto
 		if (options.shortcut) NotifyShortcutLaunch(options);
 		return AUTOMATION_EXIT_SUCCESS;
 	case APP_LAUNCH_INVALID_TARGET: return AUTOMATION_EXIT_TARGET_INVALID;
+	case APP_LAUNCH_ROUTE_INVALID: return AUTOMATION_EXIT_ROUTE_INVALID;
+	case APP_LAUNCH_PROXY_START_FAILED: return AUTOMATION_EXIT_PROXY_START_FAILED;
 	case APP_LAUNCH_POLICY_BLOCKED: return AUTOMATION_EXIT_POLICY_BLOCKED;
 	case APP_LAUNCH_INJECTION_FAILED:
 	case APP_LAUNCH_PACKAGED_INJECTION_FAILED: return AUTOMATION_EXIT_INJECTION_FAILED;
@@ -953,9 +960,7 @@ BOOL CProxyLaneDlg::RefreshProfileCommandServer()
 		return TRUE;
 	}
 
-	const CString key = theApp.IsFixedProxyHost() ? AutomationCommandKey(theApp.GetAutomationOptions()) :
-		m_MainTab.GetRunningProfileName();
-	return theApp.ActivateProfileCommandServer(key, GetSafeHwnd());
+	return theApp.ActivateProfileCommandServer(m_MainTab.GetRunningProfileName(), GetSafeHwnd());
 }
 
 BOOL CProxyLaneDlg::AddTaskbarIcons()
@@ -1039,14 +1044,19 @@ LRESULT CProxyLaneDlg::OnProfileCommandRequest(WPARAM, LPARAM lParam)
 	const CString key = AutomationCommandKey(options);
 	if (!InterlockedCompareExchange(&request->cancelled, FALSE, FALSE))
 	{
-		if ((options.proxyMode == LaunchProxyMode::Unified && theApp.IsUnifiedCommandServerActive()) ||
-			(options.proxyMode == LaunchProxyMode::Fixed && theApp.IsFixedProxyHost() &&
-				theApp.IsProfileCommandServerActive(key)))
+		if (options.proxyMode != LaunchProxyMode::Named && theApp.IsUnifiedCommandServerActive())
 		{
-			CPage1* page1 = m_MainTab.GetPage1();
-			exitCode = page1 ? page1->StartAutomationProxy(options) : AUTOMATION_EXIT_PROXY_START_FAILED;
-			if (exitCode == AUTOMATION_EXIT_SUCCESS)
+			if (options.fixedOperation != FixedProxyOperation::None)
+				exitCode = m_MainTab.GetPage3()->FixedProxyCommand(options, request->process);
+			else if (options.proxyMode == LaunchProxyMode::Fixed)
 				exitCode = LaunchAutomationTarget(options, request->process);
+			else
+			{
+				CPage1* page1 = m_MainTab.GetPage1();
+				exitCode = page1 ? page1->StartAutomationProxy(options) : AUTOMATION_EXIT_PROXY_START_FAILED;
+				if (exitCode == AUTOMATION_EXIT_SUCCESS)
+					exitCode = LaunchAutomationTarget(options, request->process);
+			}
 		}
 		else if (options.proxyMode == LaunchProxyMode::Named && m_MainTab.IsProxyRunning() &&
 			theApp.IsProfileCommandServerActive(key) &&
@@ -1205,7 +1215,7 @@ CProxyLaneDlg::OnShellIconNotify(
 			ShowAndActivate();
 			break;
 		case WM_RBUTTONUP:
-			ShowTaskbarMenu();
+			ShowProxyMenu();
 			break;
 		default:
 			break;
@@ -1298,24 +1308,93 @@ void CProxyLaneDlg::HideBrowserNotification()
 	Shell_NotifyIcon(NIM_MODIFY, &data);
 }
 
-void CProxyLaneDlg::ShowTaskbarMenu()
+bool CProxyLaneDlg::GetOtherUnifiedApps(DWORD pid, ULONGLONG created, CString& names)
 {
+	names.Empty();
+	std::vector<_myPROCESSINFO> hooked;
+	ProxyProcessIdentity::Snapshot snapshot;
+	if (!m_MainTab.GetPage3()->GetRunningHookedProcesses(hooked) ||
+		!ProxyProcessIdentity::QuerySnapshot(snapshot) || !snapshot.complete) return false;
+	std::map<DWORD, const _myPROCESSINFO*> unified;
+	for (const auto& process : hooked)
+	{
+		const auto live = snapshot.creationTimes.find(process.pid);
+		if (live != snapshot.creationTimes.end() && live->second == process.startTimeValue &&
+			m_MainTab.GetPage1()->MatchesRuntimeRoute(process.pid, process.startTimeValue, nullptr))
+			unified.emplace(process.pid, &process);
+	}
+	const auto source = unified.find(pid);
+	if (source == unified.end() || source->second->startTimeValue != created) return false;
+	std::map<DWORD, DWORD> parents;
+	for (const auto& process : snapshot.processes)
+	{
+		const auto parent = unified.find(process.parentPid);
+		if (unified.count(process.pid) && parent != unified.end() &&
+			parent->second->startTimeValue <= process.creationTime) parents.emplace(process.pid, process.parentPid);
+	}
+	auto root = pid;
+	for (auto parent = parents.find(root); parent != parents.end(); parent = parents.find(root))
+		root = parent->second;
+	for (const auto& entry : unified)
+	{
+		if (entry.first == root || parents.count(entry.first)) continue;
+		CString name;
+		name.Format(L"\r\n  %s (PID %lu)", entry.second->proname, entry.first);
+		names += name;
+	}
+	return true;
+}
+
+void CProxyLaneDlg::ShowProxyMenu(HWND badge, HWND target, const POINT* anchor)
+{
+	const bool fromBadge = badge != NULL;
+	CPage1* page1 = m_MainTab.GetPage1();
+	if (!page1) return;
+	DWORD pid = 0;
+	ULONGLONG created = 0;
+	HANDLE process = NULL;
+	if (fromBadge)
+	{
+		::GetWindowThreadProcessId(target, &pid);
+		if (!pid || !m_MainTab.GetPage3()->IsProcessHooked(pid)) return;
+		process = OpenProcess(SYNCHRONIZE | 0x1000, FALSE, pid);
+		if (!process) process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+		if (!process) return;
+		created = ProcessActions::CreationTime(process);
+		if (!created) { CloseHandle(process); return; }
+	}
+	struct ProcessHandle
+	{
+		HANDLE value;
+		~ProcessHandle() { if (value) CloseHandle(value); }
+	} identity{process};
+	const auto fixed = fromBadge ? page1->GetFixedRuntimeRoute(pid, created) : nullptr;
+	const auto stillCurrent = [&]() {
+		DWORD ownerPid = 0;
+		::GetWindowThreadProcessId(target, &ownerPid);
+		return !fromBadge || (ownerPid == pid && ::IsWindow(badge) &&
+			WaitForSingleObject(process, 0) == WAIT_TIMEOUT && page1->GetFixedRuntimeRoute(pid, created) == fixed);
+	};
+	const HWND menuOwner = fromBadge ? badge : m_hWnd;
+	const CString badgeTitle = Localization::Get(L"badge.menu_title");
+	const auto badgeError = [&]() {
+		::MessageBoxW(menuOwner, Localization::Get(L"badge.menu_failed"), badgeTitle, MB_OK | MB_ICONWARNING);
+	};
 	CMenu menu;
 	if (!menu.CreatePopupMenu())
 		return;
 
-	menu.AppendMenu(MF_STRING, TASKBAR_MENU_OPEN,
-		Localization::Get(_T("tray.open")));
-	menu.AppendMenu(MF_SEPARATOR);
-
-	CPage1* page1 = m_MainTab.GetPage1();
+	if (!fromBadge)
+	{
+		menu.AppendMenu(MF_STRING, TASKBAR_MENU_OPEN, Localization::Get(_T("tray.open")));
+		menu.AppendMenu(MF_SEPARATOR);
+	}
 	std::vector<CString> profiles;
-	const BOOL running = m_MainTab.IsProxyRunning();
-	const CString activeProfile = running
-		? m_MainTab.GetRunningProfileName()
-		: (page1 ? page1->GetSelectedProfileName() : CString());
+	const BOOL running = fixed ? !fixed->stopped : m_MainTab.IsProxyRunning();
+	const CString activeProfile = fixed ? AppProxyBinding::ProfileName(fixed->target.profileId) :
+		running ? m_MainTab.GetRunningProfileName() : page1->GetSelectedProfileName();
 
-	if (running)
+	if (running && !fromBadge)
 	{
 		CString reason;
 		const auto health = page1->GetRunningChainHealth(&reason);
@@ -1335,7 +1414,7 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 	{
 		CString profileName;
 		CString nodeName;
-		bool isSubscriptionNode = false;
+		bool selected = false;
 	};
 	std::vector<TrayProfileAction> trayActions;
 	std::vector<std::unique_ptr<CMenu>> subMenus;
@@ -1379,6 +1458,7 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 					std::unique_ptr<CMenu> subMenu(new CMenu());
 					if (subMenu->CreatePopupMenu())
 					{
+						if (fixed && isActiveProfile) selectedNode = fixed->target.node;
 						if (subNodes.empty())
 						{
 							subMenu->AppendMenu(MF_STRING | MF_DISABLED | MF_GRAYED, 0,
@@ -1399,7 +1479,7 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 								TrayProfileAction action;
 								action.profileName = profileName;
 								action.nodeName = nodeName;
-								action.isSubscriptionNode = true;
+								action.selected = (flags & MF_CHECKED) != 0;
 								trayActions.push_back(action);
 								subMenu->AppendMenu(flags, cmdId, EscapeMenuText(label));
 							}
@@ -1421,6 +1501,7 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 				const UINT cmdId = TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(trayActions.size());
 				TrayProfileAction action;
 				action.profileName = profileName;
+				action.selected = isActiveProfile;
 				trayActions.push_back(action);
 				profileMenu.AppendMenu(flags, cmdId, EscapeMenuText(profileName));
 			}
@@ -1443,6 +1524,7 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 						const UINT cmdId = TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(trayActions.size());
 						TrayProfileAction action;
 						action.profileName = customName;
+						action.selected = isActiveCustom;
 						trayActions.push_back(action);
 						customMenu->AppendMenu(flags, cmdId, EscapeMenuText(customName));
 					}
@@ -1469,11 +1551,12 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 					bool activeGroup = false;
 					for (const auto& profile : members)
 					{
-						const bool active = running && profile.CompareNoCase(activeProfile) == 0;
+						const bool active = (running || fixed) && profile.CompareNoCase(activeProfile) == 0;
 						activeGroup = activeGroup || active;
 						const UINT id = TASKBAR_MENU_PROFILE_FIRST + static_cast<UINT>(trayActions.size());
 						TrayProfileAction action;
 						action.profileName = profile;
+						action.selected = active;
 						trayActions.push_back(action);
 						submenu->AppendMenu(MF_STRING | (active ? MF_CHECKED : 0), id, EscapeMenuText(profile));
 					}
@@ -1488,26 +1571,29 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 
 		menu.AppendMenu(MF_POPUP,
 			reinterpret_cast<UINT_PTR>(profileMenu.Detach()),
-			Localization::Get(_T("tray.proxy_menu")));
+			Localization::Get(fromBadge ? L"badge.menu_change" : L"tray.proxy_menu"));
 	}
 
-	if (running)
+	if (running || fromBadge)
 	{
-		menu.AppendMenu(MF_STRING, TASKBAR_MENU_STOP_PROXY,
-			Localization::Get(_T("action.stop_proxy")));
+		menu.AppendMenu(MF_STRING | (running ? 0 : MF_GRAYED), TASKBAR_MENU_STOP_PROXY,
+			Localization::Get(fromBadge ? L"badge.menu_stop" : L"action.stop_proxy"));
+	}
+	if (!fromBadge)
+	{
+		menu.AppendMenu(MF_SEPARATOR);
+		menu.AppendMenu(MF_STRING, TASKBAR_MENU_EXIT, Localization::Get(_T("tray.exit")));
 	}
 
-	menu.AppendMenu(MF_SEPARATOR);
-	menu.AppendMenu(MF_STRING, TASKBAR_MENU_EXIT,
-		Localization::Get(_T("tray.exit")));
-
-	CPoint cursor;
-	GetCursorPos(&cursor);
-	SetForegroundWindow();
+	POINT cursor = {};
+	if (anchor) cursor = *anchor;
+	else GetCursorPos(&cursor);
+	::SetForegroundWindow(menuOwner);
 	const UINT command = TrackPopupMenu(menu.GetSafeHmenu(),
 		TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-		cursor.x, cursor.y, 0, m_hWnd, NULL);
-	PostMessage(WM_NULL);
+		cursor.x, cursor.y, 0, menuOwner, NULL);
+	::PostMessageW(menuOwner, WM_NULL, 0, 0);
+	if (!command || !stillCurrent()) return;
 
 	if (command == TASKBAR_MENU_OPEN)
 	{
@@ -1515,8 +1601,21 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 	}
 	else if (command == TASKBAR_MENU_STOP_PROXY)
 	{
-		if (page1 && !page1->StopProxy())
-			ShowAndActivate();
+		if (fromBadge)
+		{
+			const CString message = Localization::Get(fixed ? L"badge.confirm_stop_fixed" : L"badge.confirm_stop_unified");
+			if (::MessageBoxW(menuOwner, message, badgeTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES ||
+				!stillCurrent()) return;
+		}
+		if (fixed)
+		{
+			if (!page1->ChangeBadgeFixedRoute(pid, created, nullptr)) badgeError();
+		}
+		else if (!page1->StopProxy())
+		{
+			if (fromBadge) badgeError();
+			else ShowAndActivate();
+		}
 	}
 	else if (command == TASKBAR_MENU_CHAIN_REPLACE || command == TASKBAR_MENU_CHAIN_RETRY)
 	{
@@ -1534,33 +1633,60 @@ void CProxyLaneDlg::ShowTaskbarMenu()
 		command < TASKBAR_MENU_PROFILE_FIRST + trayActions.size())
 	{
 		const TrayProfileAction& action = trayActions[command - TASKBAR_MENU_PROFILE_FIRST];
-		if (action.isSubscriptionNode)
+		if (fixed)
 		{
-			if (page1 && !page1->SwitchSubscriptionNode(action.profileName, action.nodeName, TRUE))
-				ShowAndActivate();
+			if (action.selected && !fixed->stopped) return;
+			LaunchProxyTarget next;
+			if (!AppProxyBinding::MakeTarget(action.profileName, action.nodeName, next) ||
+				!page1->ChangeBadgeFixedRoute(pid, created, &next)) badgeError();
+			return;
+		}
+		if (fromBadge && !action.selected)
+		{
+			CString otherApps;
+			if (!GetOtherUnifiedApps(pid, created, otherApps)) { badgeError(); return; }
+			if (!otherApps.IsEmpty())
+			{
+				const CString message = Localization::Format(L"badge.confirm_change_unified", (LPCTSTR)otherApps);
+				if (::MessageBoxW(menuOwner, message, badgeTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES ||
+					!stillCurrent()) return;
+			}
+		}
+		BOOL switched;
+		if (!action.nodeName.IsEmpty())
+		{
+			switched = page1->SwitchSubscriptionNode(action.profileName, action.nodeName, TRUE);
+			if (!switched)
+			{
+				if (fromBadge) badgeError();
+				else ShowAndActivate();
+			}
 		}
 		else
 		{
-			StartProxyFromTaskbarProfile(action.profileName);
+			switched = StartProxyFromTaskbarProfile(action.profileName);
 		}
+		if (fromBadge && running && !action.selected && switched) page1->DisconnectUnifiedProcesses();
 	}
 }
 
-void CProxyLaneDlg::StartProxyFromTaskbarProfile(LPCTSTR profileName)
+BOOL CProxyLaneDlg::StartProxyFromTaskbarProfile(LPCTSTR profileName)
 {
 	CPage1* page1 = m_MainTab.GetPage1();
 	if (!page1)
-		return;
+		return FALSE;
 
 	if (page1->HasUnsavedProfileChanges())
 	{
 		ShowAndActivate();
 		if (!page1->ConfirmDiscardUnsavedChanges())
-			return;
+			return FALSE;
 	}
 
-	if (!page1->SwitchToSavedProfile(profileName, TRUE, TRUE))
+	const BOOL switched = page1->SwitchToSavedProfile(profileName, TRUE, TRUE);
+	if (!switched)
 		ShowAndActivate();
+	return switched;
 }
 
 void CProxyLaneDlg::ShowAndActivate()

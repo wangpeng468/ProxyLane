@@ -770,6 +770,8 @@ DWORD CProxyReceptionCentre::TakeLaunchLanguage(DWORD processId)
 	if (!expected || !QueryProcessCreateTime(processId, &actual) || actual != expected)
 		return PROXY_LANGUAGE_SYSTEM;
 	auto settings = m_pGlobalProxy->GetSettingsInstance();
+	DWORD language = PROXY_LANGUAGE_SYSTEM;
+	if (settings && settings->GetProcessProfile(processId, actual, nullptr, nullptr, &language)) return language;
 	return settings ? settings->GetProxyLanguage() : PROXY_LANGUAGE_SYSTEM;
 }
 
@@ -1296,7 +1298,7 @@ void CProxyReceptionCentre::CheckSuspendedChildren()
 	m_SuspendedChildObservations.swap(nextObservations);
 }
 
-BOOL CProxyReceptionCentre::GetProxySettingsInfo(LPProxySettingsInfo lpPSI)
+BOOL CProxyReceptionCentre::GetProxySettingsInfo(LPProxySettingsInfo lpPSI, DWORD pid)
 {
 	IProxySettings* pPS = m_pGlobalProxy->GetSettingsInstance();
 
@@ -1305,14 +1307,20 @@ BOOL CProxyReceptionCentre::GetProxySettingsInfo(LPProxySettingsInfo lpPSI)
 		return FALSE;
 	}
 
+	ULONGLONG created = 0;
+	if (pid && QueryProcessCreateTime(pid, &created) &&
+		pPS->GetProcessProfile(pid, created, lpPSI, nullptr, nullptr)) return TRUE;
 	return pPS->GetProxySettings(lpPSI);
 }
 
-BOOL CProxyReceptionCentre::GetProxyTimezoneInfo(LPProxyTimezonePayload payload)
+BOOL CProxyReceptionCentre::GetProxyTimezoneInfo(LPProxyTimezonePayload payload, DWORD pid)
 {
 	if (!payload || !m_pGlobalProxy)
 		return FALSE;
 	IProxySettings* pPS = m_pGlobalProxy->GetSettingsInstance();
+	ULONGLONG created = 0;
+	if (pPS && pid && QueryProcessCreateTime(pid, &created) &&
+		pPS->GetProcessProfile(pid, created, nullptr, payload, nullptr)) return TRUE;
 	return pPS && pPS->GetProxyTimezoneInfo(payload);
 }
 

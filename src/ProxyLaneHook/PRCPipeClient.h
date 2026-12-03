@@ -33,7 +33,7 @@ public:
 	static DWORD PRCGetProxyLanguage(LPCTSTR pipeName, DWORD timeoutMs = 1500);
 	BOOL PRCGetProxyInfo(LPPRCClient lpClientInfo, LPProxyInfo lpPI);
 
-	BOOL PRCShouldInjectNewProcess(LPHookNewProcessInfo lphnpi, bool recordOnly = false, bool queryOnly = false, bool* replied = NULL);
+	BOOL PRCShouldInjectNewProcess(LPHookNewProcessInfo lphnpi, bool recordOnly = false, bool queryOnly = false, bool* replied = NULL, bool fixedLaunch = false);
 	BOOL PRCNotifyChildInjectionResult(LPHookNewProcessInfo lphnpi, BOOL succeeded);
 	BOOL PRCNotifyChildReleased(LPHookNewProcessInfo lphnpi);
 	BOOL PRCRegisterProcessIdentity(LPHookProcessIdentityInfo identity);
